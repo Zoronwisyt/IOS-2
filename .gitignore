@@ -1,0 +1,10 @@
+# Ignore large IPA archives, unpacked app bundles, and binary backups
+*.ipa
+*.orig
+Alight Motion/
+backups/
+dist/
+tweak/AMImportFix/build/
+__pycache__/
+*.pyc
+.DS_Store

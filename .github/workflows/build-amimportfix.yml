@@ -1,0 +1,50 @@
+name: Build AMImportFix iOS Dylib
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'tweak/AMImportFix/**'
+      - '.github/workflows/build-amimportfix.yml'
+  workflow_dispatch:
+
+jobs:
+  build-ios-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode iOS SDK
+        run: |
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos clang --version
+
+      - name: Compile AMImportFix.dylib (ARM64, iOS 14.4+)
+        run: |
+          mkdir -p dist
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -miphoneos-version-min=14.4 \
+            -install_name @rpath/AMImportFix.dylib \
+            -O2 \
+            -Wall -Wextra \
+            -framework UIKit \
+            -framework Foundation \
+            -framework UniformTypeIdentifiers \
+            -lobjc \
+            tweak/AMImportFix/AMImportFix.m \
+            -o dist/AMImportFix.dylib
+          codesign -f -s - dist/AMImportFix.dylib
+          file dist/AMImportFix.dylib
+          otool -L dist/AMImportFix.dylib
+          ls -lh dist/AMImportFix.dylib
+
+      - name: Upload AMImportFix.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AMImportFix-dylib
+          path: dist/AMImportFix.dylib
+          if-no-files-found: error

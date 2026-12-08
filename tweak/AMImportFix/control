@@ -1,0 +1,9 @@
+Package: com.alightcreative.motion.importfix
+Name: AMImportFix
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Direct Main Menu Import button (.amproj/.xml/links) and pre-import media URI repair for Alight Motion 6.2.60 (Build 869).
+Maintainer: Wrench
+Author: Wrench
+Section: Tweaks
+Depends: firmware (>= 14.4)
