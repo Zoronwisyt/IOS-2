@@ -1,18 +1,18 @@
 // AMImportFix.m
-// Alight Motion 6.2.60 (Build 869) — Redesigned Dark-Mode Home UI + Direct Import & Media/Link Repair Tweak
-// Uses pure libobjc swizzling (no CydiaSubstrate required — works on jailed sideloaded IPAs).
+// Alight Motion 6.2.60 (Build 869) — Full Dark-Mode Shell UI + Direct Import & Media/Link Repair Tweak
+// Pure libobjc swizzling (no CydiaSubstrate required — works on jailed sideloaded IPAs).
 //
 // Verified target symbols on Alight Motion 6.2.60 (Build 869), ARM64, UUID 83b26e67defe3ddb9f91482e576a3570:
 //   - _TtC12AlightMotion6MainVC      (class @ 0x103299ef0)
 //       - viewDidLoad                (IMP   @ 0x100509b4c)
 //       - viewWillAppear:            (IMP   @ 0x10050bd94)
+//       - viewDidAppear:             (IMP   @ 0x10050c184)
+//       - viewDidLayoutSubviews      (IMP   @ 0x10050c32c)
 //       - onTapAdd:                  (IMP   @ 0x100513298)
 //       - onTapAccount:              (IMP   @ 0x100514a58)
 //       - onTapSettingButton:        (IMP   @ 0x10051324c)
 //       - topBar                     (IMP   @ 0x100509080)
 //       - tabBarView                 (IMP   @ 0x10050911c)
-//       - settingButton              (IMP   @ 0x100508fe4)
-//       - accountButton              (IMP   @ 0x100509018)
 //   - _TtC12AlightMotion11AppDelegate (class @ 0x1032970a0)
 //       - application:openURL:options:                       (IMP @ 0x1001ec6f4)
 //       - application:continueUserActivity:restorationHandler: (IMP @ 0x1001ec81c)
@@ -23,12 +23,18 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-static const void *kAMHomeOverlayKey = &kAMHomeOverlayKey;
-static const void *kAMImportCoordinatorKey = &kAMImportCoordinatorKey;
+static const void *kAMDarkShellKey = &kAMDarkShellKey;
 static IMP gOrigMainVCViewDidLoad = NULL;
 static IMP gOrigMainVCViewWillAppear = NULL;
 static IMP gOrigMainVCViewDidAppear = NULL;
 static IMP gOrigMainVCViewDidLayoutSubviews = NULL;
+
+typedef NS_ENUM(NSInteger, AMTabIndex) {
+    AMTabHome = 0,
+    AMTabTutorials = 1,
+    AMTabProjects = 2,
+    AMTabTemplates = 3,
+};
 
 #pragma mark - Color Palette (Dark Mode)
 
@@ -39,6 +45,61 @@ static UIColor *AMColorTabBar(void)      { return [UIColor colorWithRed:0.098 gr
 static UIColor *AMColorAccent(void)      { return [UIColor colorWithRed:0.161 green:0.780 blue:0.561 alpha:1.0]; } // #29C78F
 static UIColor *AMColorTextPrimary(void) { return [UIColor colorWithWhite:0.96 alpha:1.0]; }
 static UIColor *AMColorTextMuted(void)   { return [UIColor colorWithRed:0.58 green:0.61 blue:0.66 alpha:1.0]; }
+
+#pragma mark - Recursive Dark Theme Engine for Native Tabs
+
+static CGFloat AMColorLuminance(UIColor *c, CGFloat *outAlpha) {
+    if (!c) { if (outAlpha) *outAlpha = 0; return -1; }
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([c getRed:&r green:&g blue:&b alpha:&a]) {
+        if (outAlpha) *outAlpha = a;
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    CGFloat w = 0;
+    if ([c getWhite:&w alpha:&a]) {
+        if (outAlpha) *outAlpha = a;
+        return w;
+    }
+    if (outAlpha) *outAlpha = 0;
+    return -1;
+}
+
+static void AMApplyDarkThemeToViewTree(UIView *view, UIView *skipSubtree, int depth) {
+    if (!view || view == skipSubtree || depth > 14) return;
+    if (@available(iOS 13.0, *)) {
+        view.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    }
+
+    CGFloat alpha = 0;
+    CGFloat lum = AMColorLuminance(view.backgroundColor, &alpha);
+    if (alpha > 0.5 && lum > 0.70) {
+        if ([view isKindOfClass:[UITableViewCell class]] || [view isKindOfClass:[UICollectionViewCell class]]) {
+            view.backgroundColor = AMColorCard();
+        } else {
+            view.backgroundColor = AMColorBg();
+        }
+    }
+
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *lbl = (UILabel *)view;
+        CGFloat ta = 0;
+        CGFloat tl = AMColorLuminance(lbl.textColor, &ta);
+        if (ta > 0.5 && tl >= 0 && tl < 0.30) {
+            lbl.textColor = AMColorTextPrimary();
+        }
+    } else if ([view isKindOfClass:[UITableView class]]) {
+        UITableView *tv = (UITableView *)view;
+        tv.backgroundColor = AMColorBg();
+        tv.separatorColor = AMColorCardBorder();
+    } else if ([view isKindOfClass:[UICollectionView class]]) {
+        UICollectionView *cv = (UICollectionView *)view;
+        cv.backgroundColor = AMColorBg();
+    }
+
+    for (UIView *sub in view.subviews) {
+        AMApplyDarkThemeToViewTree(sub, skipSubtree, depth + 1);
+    }
+}
 
 #pragma mark - Helpers & URL/File Import Logic
 
@@ -166,7 +227,7 @@ static NSURL *AMPrepareImportFile(NSURL *pickedURL, NSError **outError) {
     return destURL;
 }
 
-#pragma mark - Local Project Scanner (Reads Real Projects from Sandbox)
+#pragma mark - Local Project Scanner (Scans Documents/, Library/, and Application Support/)
 
 @interface AMRecentProjectItem : NSObject
 @property (nonatomic, copy) NSString *title;
@@ -210,22 +271,37 @@ static NSString *AMRelativeTimeString(NSDate *date) {
     return [NSString stringWithFormat:@"%dd ago", (int)(diff / 86400)];
 }
 
+static BOOL AMShouldSkipPath(NSString *path) {
+    static NSArray<NSString *> *skipTokens = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        skipTokens = @[
+            @"/BuiltinEffects/", @"/Inbox/", @"/Preferences/", @"/Cookies/",
+            @"/WebKit/", @"/SplashBoard/", @"/HTTPStorages/", @"/Saved Application State/",
+            @"/Caches/com.apple.", @"/Caches/Snapshots/", @"/Application Support/Google/"
+        ];
+    });
+    for (NSString *tok in skipTokens) {
+        if ([path containsString:tok]) return YES;
+    }
+    return NO;
+}
+
 static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSMutableArray<NSURL *> *roots = [NSMutableArray array];
     NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-    NSURL *appSup = [fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-    if (docs) [roots addObject:docs];
-    if (appSup) [roots addObject:appSup];
-
-    // Index cached thumbnails by stem/id if present
-    NSMutableDictionary<NSString *, NSURL *> *thumbByStem = [NSMutableDictionary dictionary];
+    NSURL *lib = [fm URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *caches = [fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    NSArray<NSURL *> *thumbRoots = caches ? @[caches, docs ?: caches, appSup ?: caches] : @[];
-    for (NSURL *tr in thumbRoots) {
-        NSURL *thumbDir = [tr URLByAppendingPathComponent:@"projectThumbnails"];
-        if ([fm fileExistsAtPath:thumbDir.path]) {
-            NSArray<NSURL *> *imgs = [fm contentsOfDirectoryAtURL:thumbDir includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+
+    // Index cached thumbnails across projectThumbnails & thumbs folders
+    NSMutableDictionary<NSString *, NSURL *> *thumbByStem = [NSMutableDictionary dictionary];
+    NSMutableArray<NSURL *> *thumbSearchRoots = [NSMutableArray array];
+    if (caches) [thumbSearchRoots addObject:[caches URLByAppendingPathComponent:@"projectThumbnails"]];
+    if (lib)    [thumbSearchRoots addObject:[lib URLByAppendingPathComponent:@"projectThumbnails"]];
+    if (docs)   [thumbSearchRoots addObject:[docs URLByAppendingPathComponent:@"projectThumbnails"]];
+    for (NSURL *td in thumbSearchRoots) {
+        if ([fm fileExistsAtPath:td.path]) {
+            NSArray<NSURL *> *imgs = [fm contentsOfDirectoryAtURL:td includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
             for (NSURL *img in imgs) {
                 NSString *stem = img.lastPathComponent.stringByDeletingPathExtension;
                 if (stem.length > 0) thumbByStem[stem] = img;
@@ -233,6 +309,11 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
         }
     }
 
+    NSMutableArray<NSURL *> *roots = [NSMutableArray array];
+    if (docs) [roots addObject:docs];
+    if (lib)  [roots addObject:lib]; // Includes Library/projects & Library/Application Support
+
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
     NSMutableArray<AMRecentProjectItem *> *items = [NSMutableArray array];
     NSRegularExpression *titleRx = [NSRegularExpression regularExpressionWithPattern:@"title=\"([^\"]+)\"" options:0 error:nil];
     NSRegularExpression *wRx = [NSRegularExpression regularExpressionWithPattern:@"width=\"([0-9]+)\"" options:0 error:nil];
@@ -244,16 +325,18 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
                                                          options:NSDirectoryEnumerationSkipsHiddenFiles
                                                     errorHandler:nil];
         for (NSURL *u in en) {
+            NSString *path = u.path;
+            if (!path || AMShouldSkipPath(path)) continue;
             NSString *ext = u.pathExtension.lowercaseString;
             if (!([ext isEqualToString:@"xml"] || [ext isEqualToString:@"amproj"])) continue;
-            if ([u.path containsString:@"/BuiltinEffects/"] || [u.path containsString:@"/Inbox/"]) continue;
+            if ([seenPaths containsObject:path]) continue;
 
             NSString *title = u.lastPathComponent.stringByDeletingPathExtension;
             NSString *aspect = @"16:9";
 
             if ([ext isEqualToString:@"xml"]) {
                 NSFileHandle *fh = [NSFileHandle fileHandleForReadingFromURL:u error:nil];
-                NSData *head = [fh readDataOfLength:1024];
+                NSData *head = [fh readDataOfLength:4096];
                 [fh closeFile];
                 NSString *hdr = head.length ? [[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding] : nil;
                 if (!hdr || ![hdr containsString:@"<scene"]) continue;
@@ -271,6 +354,7 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
                 }
             }
 
+            [seenPaths addObject:path];
             NSDate *mod = nil;
             [u getResourceValue:&mod forKey:NSURLContentModificationDateKey error:nil];
 
@@ -282,20 +366,79 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
             item.fileURL = u;
 
             NSString *stem = u.lastPathComponent.stringByDeletingPathExtension;
-            NSURL *tURL = thumbByStem[stem];
+            NSString *parentName = u.URLByDeletingLastPathComponent.lastPathComponent;
+            NSURL *tURL = thumbByStem[stem] ?: thumbByStem[parentName];
+            if (!tURL) {
+                // Also check sibling thumbnail images inside a project folder
+                NSURL *sibPng = [[u URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"thumb.png"];
+                NSURL *sibJpg = [[u URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"thumb.jpg"];
+                if ([fm fileExistsAtPath:sibPng.path]) tURL = sibPng;
+                else if ([fm fileExistsAtPath:sibJpg.path]) tURL = sibJpg;
+            }
             if (tURL) {
                 item.thumbnail = [UIImage imageWithContentsOfFile:tURL.path];
             }
             [items addObject:item];
-            if (items.count >= 12) break;
+            if (items.count >= 24) break;
         }
-        if (items.count >= 12) break;
+        if (items.count >= 24) break;
     }
 
     [items sortUsingComparator:^NSComparisonResult(AMRecentProjectItem *a, AMRecentProjectItem *b) {
         return [b.modifiedDate compare:a.modifiedDate];
     }];
     return items;
+}
+
+#pragma mark - Native Tab Bar Forwarder
+
+static void AMTriggerNativeTabColumn(UIViewController *mainVC, NSInteger columnIndex0To4) {
+    if (!mainVC || !mainVC.view) return;
+    UIView *tabContainer = nil;
+    SEL tabSel = NSSelectorFromString(@"tabBarView");
+    if ([mainVC respondsToSelector:tabSel]) {
+        UIView *v = ((UIView *(*)(id, SEL))objc_msgSend)(mainVC, tabSel);
+        if ([v isKindOfClass:[UIView class]]) tabContainer = v;
+    }
+    if (!tabContainer) tabContainer = mainVC.view;
+
+    // Collect interactive controls/buttons in the bottom 110pt of MainVC
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    CGFloat minY = mainVC.view.bounds.size.height - 115.0;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:tabContainer];
+    while (queue.count > 0) {
+        UIView *cur = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        CGRect fInMain = [cur convertRect:cur.bounds toView:mainVC.view];
+        if (fInMain.origin.y >= minY && fInMain.size.width > 20 && fInMain.size.width < mainVC.view.bounds.size.width * 0.45 && fInMain.size.height >= 24) {
+            if ([cur isKindOfClass:[UIControl class]] || cur.gestureRecognizers.count > 0) {
+                [candidates addObject:cur];
+            }
+        }
+        for (UIView *sub in cur.subviews) {
+            if (![NSStringFromClass([sub class]) hasPrefix:@"AMDarkShell"]) {
+                [queue addObject:sub];
+            }
+        }
+    }
+
+    CGFloat targetX = mainVC.view.bounds.size.width * ((columnIndex0To4 + 0.5) / 5.0);
+    UIView *best = nil;
+    CGFloat bestDist = 1e9;
+    for (UIView *c in candidates) {
+        CGRect f = [c convertRect:c.bounds toView:mainVC.view];
+        CGFloat dist = fabs(CGRectGetMidX(f) - targetX);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = c;
+        }
+    }
+
+    if ([best isKindOfClass:[UIControl class]]) {
+        [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
+    } else if (best) {
+        [best accessibilityActivate];
+    }
 }
 
 #pragma mark - Recent Project Cell
@@ -389,6 +532,7 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     _aspectBadge.text = [NSString stringWithFormat:@" %@ ", item.aspectRatio];
     if (item.thumbnail) {
         _thumbView.image = item.thumbnail;
+        _thumbView.contentMode = UIViewContentModeScaleAspectFill;
     } else {
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIImageSymbolWeightRegular];
         _thumbView.image = [[UIImage systemImageNamed:@"film" withConfiguration:cfg] imageWithTintColor:AMColorTextMuted() renderingMode:UIImageRenderingModeAlwaysOriginal];
@@ -398,32 +542,49 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
 
 @end
 
-#pragma mark - Redesigned Dark Home UI & Import Coordinator
+#pragma mark - Persistent Dark Shell View (Top Bar + Home Content + Bottom Tab Bar)
 
-@interface AMHomeOverlayView : UIView <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UIDocumentPickerDelegate>
+@interface AMDarkShellView : UIView <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UIDocumentPickerDelegate>
 @property (nonatomic, weak) UIViewController *mainVC;
+@property (nonatomic, assign) AMTabIndex selectedTab;
+@property (nonatomic, strong) UIView *topBarChrome;
+@property (nonatomic, strong) UILabel *sectionTitleLabel;
+@property (nonatomic, strong) UIView *homeContentView;
+@property (nonatomic, strong) UIView *bottomTabBarChrome;
 @property (nonatomic, strong) UICollectionView *projectsGrid;
+@property (nonatomic, strong) UIRefreshControl *refreshControl;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) UIButton *importButton;
-@property (nonatomic, strong) UIButton *returnHomePill;
+@property (nonatomic, strong) NSArray<UIButton *> *tabButtons;
 @property (nonatomic, strong) NSArray<AMRecentProjectItem *> *projects;
 - (instancetype)initWithMainVC:(UIViewController *)mainVC;
 - (void)reloadProjects;
 @end
 
-@implementation AMHomeOverlayView
+@implementation AMDarkShellView
 
 - (instancetype)initWithMainVC:(UIViewController *)mainVC {
     self = [super initWithFrame:CGRectZero];
     if (self) {
         _mainVC = mainVC;
+        _selectedTab = AMTabHome;
         _projects = @[];
-        self.backgroundColor = AMColorBg();
+        self.backgroundColor = [UIColor clearColor];
         self.translatesAutoresizingMaskIntoConstraints = NO;
         [self buildUI];
         [self reloadProjects];
     }
     return self;
+}
+
+// Pass touches in the middle area through to native dark-themed Tutorials/Projects/Templates
+// whenever homeContentView is hidden, while always handling Top Bar & Bottom Tab Bar touches.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit == self) {
+        return nil;
+    }
+    return hit;
 }
 
 - (UIView *)makeQuickActionCardWithTitle:(NSString *)title symbol:(NSString *)symbol tint:(UIColor *)tint action:(SEL)action {
@@ -469,23 +630,23 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     return card;
 }
 
-- (UIButton *)makeTabButtonWithTitle:(NSString *)title symbol:(NSString *)symbol active:(BOOL)active action:(SEL)action {
+- (UIButton *)makeTabButtonWithTag:(NSInteger)tag title:(NSString *)title symbol:(NSString *)symbol action:(SEL)action {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.translatesAutoresizingMaskIntoConstraints = NO;
+    b.tag = tag;
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
 
-    UIColor *c = active ? AMColorAccent() : AMColorTextMuted();
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightMedium];
     UIImageView *iv = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbol withConfiguration:cfg]];
     iv.translatesAutoresizingMaskIntoConstraints = NO;
-    iv.tintColor = c;
+    iv.tag = 101;
     iv.userInteractionEnabled = NO;
 
     UILabel *lbl = [[UILabel alloc] init];
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.text = title;
-    lbl.font = [UIFont systemFontOfSize:10.5 weight:active ? UIFontWeightSemibold : UIFontWeightRegular];
-    lbl.textColor = c;
+    lbl.tag = 102;
+    lbl.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
     lbl.textAlignment = NSTextAlignmentCenter;
     lbl.userInteractionEnabled = NO;
 
@@ -500,28 +661,35 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     return b;
 }
 
+- (void)updateTabSelectionVisuals {
+    NSArray<NSString *> *titles = @[@"", @"Tutorials", @"Projects", @"Templates"];
+    _sectionTitleLabel.text = (self.selectedTab >= 0 && self.selectedTab < (NSInteger)titles.count) ? titles[self.selectedTab] : @"";
+
+    for (UIButton *b in self.tabButtons) {
+        BOOL active = (b.tag == self.selectedTab);
+        UIColor *c = active ? AMColorAccent() : AMColorTextMuted();
+        UIImageView *iv = (UIImageView *)[b viewWithTag:101];
+        UILabel *lbl = (UILabel *)[b viewWithTag:102];
+        iv.tintColor = c;
+        lbl.textColor = c;
+        lbl.font = [UIFont systemFontOfSize:10.5 weight:active ? UIFontWeightSemibold : UIFontWeightRegular];
+    }
+}
+
 - (void)buildUI {
     UILayoutGuide *safe = self.safeAreaLayoutGuide;
 
-    // --- 1. Top Navigation Bar ---
-    UIView *topBar = [[UIView alloc] init];
-    topBar.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:topBar];
+    // --- 1. Persistent Dark Top Bar (NO "Alight Motion+" brand text on the left) ---
+    _topBarChrome = [[UIView alloc] init];
+    _topBarChrome.translatesAutoresizingMaskIntoConstraints = NO;
+    _topBarChrome.backgroundColor = AMColorBg();
+    [self addSubview:_topBarChrome];
 
-    UIImageView *logoView = [[UIImageView alloc] init];
-    logoView.translatesAutoresizingMaskIntoConstraints = NO;
-    logoView.layer.cornerRadius = 16.0;
-    logoView.clipsToBounds = YES;
-    logoView.backgroundColor = AMColorCard();
-    UIImage *appIcon = [UIImage imageNamed:@"AppIcon60x60"] ?: [UIImage systemImageNamed:@"circle.hexagongrid.fill"];
-    logoView.image = appIcon;
-    logoView.tintColor = AMColorAccent();
-
-    UILabel *brandLabel = [[UILabel alloc] init];
-    brandLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    brandLabel.text = @"Alight Motion+";
-    brandLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightBold];
-    brandLabel.textColor = AMColorTextPrimary();
+    _sectionTitleLabel = [[UILabel alloc] init];
+    _sectionTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _sectionTitleLabel.text = @"";
+    _sectionTitleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
+    _sectionTitleLabel.textColor = AMColorTextPrimary();
 
     _importButton = [UIButton buttonWithType:UIButtonTypeSystem];
     _importButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -549,19 +717,23 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     settingsBtn.tintColor = AMColorTextMuted();
     [settingsBtn addTarget:self action:@selector(onTapSettings) forControlEvents:UIControlEventTouchUpInside];
 
-    [topBar addSubview:logoView];
-    [topBar addSubview:brandLabel];
-    [topBar addSubview:_importButton];
-    [topBar addSubview:profileBtn];
-    [topBar addSubview:settingsBtn];
+    [_topBarChrome addSubview:_sectionTitleLabel];
+    [_topBarChrome addSubview:_importButton];
+    [_topBarChrome addSubview:profileBtn];
+    [_topBarChrome addSubview:settingsBtn];
 
-    // --- 2. Quick Actions (Single Clean 3-Button Row: Create Project, Use Template, Tutorials) ---
+    // --- 2. Home Content Panel (Visible only on Home tab; middle area reveals dark-themed native tabs otherwise) ---
+    _homeContentView = [[UIView alloc] init];
+    _homeContentView.translatesAutoresizingMaskIntoConstraints = NO;
+    _homeContentView.backgroundColor = AMColorBg();
+    [self addSubview:_homeContentView];
+
     UILabel *quickHeader = [[UILabel alloc] init];
     quickHeader.translatesAutoresizingMaskIntoConstraints = NO;
     quickHeader.text = @"Quick Actions";
     quickHeader.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
     quickHeader.textColor = AMColorTextPrimary();
-    [self addSubview:quickHeader];
+    [_homeContentView addSubview:quickHeader];
 
     UIStackView *quickRow = [[UIStackView alloc] initWithArrangedSubviews:@[
         [self makeQuickActionCardWithTitle:@"Create Project" symbol:@"plus" tint:AMColorAccent() action:@selector(onTapCreate)],
@@ -572,15 +744,14 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     quickRow.axis = UILayoutConstraintAxisHorizontal;
     quickRow.distribution = UIStackViewDistributionFillEqually;
     quickRow.spacing = 12.0;
-    [self addSubview:quickRow];
+    [_homeContentView addSubview:quickRow];
 
-    // --- 3. Recent Projects Header & 2-Column Grid ---
     UILabel *recentHeader = [[UILabel alloc] init];
     recentHeader.translatesAutoresizingMaskIntoConstraints = NO;
     recentHeader.text = @"Recent Projects";
     recentHeader.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
     recentHeader.textColor = AMColorTextPrimary();
-    [self addSubview:recentHeader];
+    [_homeContentView addSubview:recentHeader];
 
     UIButton *seeAllBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     seeAllBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -588,7 +759,7 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     seeAllBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
     [seeAllBtn setTitleColor:AMColorTextMuted() forState:UIControlStateNormal];
     [seeAllBtn addTarget:self action:@selector(onTapProjects) forControlEvents:UIControlEventTouchUpInside];
-    [self addSubview:seeAllBtn];
+    [_homeContentView addSubview:seeAllBtn];
 
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
     layout.minimumInteritemSpacing = 12.0;
@@ -598,44 +769,51 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     _projectsGrid = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
     _projectsGrid.translatesAutoresizingMaskIntoConstraints = NO;
     _projectsGrid.backgroundColor = [UIColor clearColor];
+    _projectsGrid.alwaysBounceVertical = YES;
     _projectsGrid.dataSource = self;
     _projectsGrid.delegate = self;
     [_projectsGrid registerClass:[AMRecentProjectCell class] forCellWithReuseIdentifier:@"AMRecentProjectCell"];
-    [self addSubview:_projectsGrid];
+
+    _refreshControl = [[UIRefreshControl alloc] init];
+    _refreshControl.tintColor = AMColorAccent();
+    [_refreshControl addTarget:self action:@selector(reloadProjects) forControlEvents:UIControlEventValueChanged];
+    _projectsGrid.refreshControl = _refreshControl;
+    [_homeContentView addSubview:_projectsGrid];
 
     _emptyLabel = [[UILabel alloc] init];
     _emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _emptyLabel.text = @"No local projects found yet.\nTap Import or + to get started.";
+    _emptyLabel.text = @"No local projects yet.\nTap Import or + to create one.";
     _emptyLabel.numberOfLines = 2;
     _emptyLabel.textAlignment = NSTextAlignmentCenter;
     _emptyLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
     _emptyLabel.textColor = AMColorTextMuted();
     _emptyLabel.hidden = YES;
-    [self addSubview:_emptyLabel];
+    [_homeContentView addSubview:_emptyLabel];
 
-    // --- 4. Dark Bottom Tab Bar ---
-    UIView *tabBar = [[UIView alloc] init];
-    tabBar.translatesAutoresizingMaskIntoConstraints = NO;
-    tabBar.backgroundColor = AMColorTabBar();
-    [self addSubview:tabBar];
+    // --- 3. Persistent Dark Bottom Tab Bar (Always visible across Home, Tutorials, Projects, Templates) ---
+    _bottomTabBarChrome = [[UIView alloc] init];
+    _bottomTabBarChrome.translatesAutoresizingMaskIntoConstraints = NO;
+    _bottomTabBarChrome.backgroundColor = AMColorTabBar();
+    [self addSubview:_bottomTabBarChrome];
 
     UIView *tabSep = [[UIView alloc] init];
     tabSep.translatesAutoresizingMaskIntoConstraints = NO;
     tabSep.backgroundColor = AMColorCardBorder();
-    [tabBar addSubview:tabSep];
+    [_bottomTabBarChrome addSubview:tabSep];
 
-    UIButton *homeTab = [self makeTabButtonWithTitle:@"Home" symbol:@"house.fill" active:YES action:@selector(onTapHome)];
-    UIButton *tutTab = [self makeTabButtonWithTitle:@"Tutorials" symbol:@"play.rectangle.on.rectangle" active:NO action:@selector(onTapTutorials)];
+    UIButton *homeTab = [self makeTabButtonWithTag:AMTabHome title:@"Home" symbol:@"house.fill" action:@selector(onTapHome)];
+    UIButton *tutTab = [self makeTabButtonWithTag:AMTabTutorials title:@"Tutorials" symbol:@"play.rectangle.on.rectangle" action:@selector(onTapTutorials)];
     UIView *centerSpacer = [[UIView alloc] init];
     centerSpacer.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButton *projTab = [self makeTabButtonWithTitle:@"Projects" symbol:@"folder.fill" active:NO action:@selector(onTapProjects)];
-    UIButton *tmplTab = [self makeTabButtonWithTitle:@"Templates" symbol:@"rectangle.grid.2x2.fill" active:NO action:@selector(onTapTemplates)];
+    UIButton *projTab = [self makeTabButtonWithTag:AMTabProjects title:@"Projects" symbol:@"folder.fill" action:@selector(onTapProjects)];
+    UIButton *tmplTab = [self makeTabButtonWithTag:AMTabTemplates title:@"Templates" symbol:@"rectangle.grid.2x2.fill" action:@selector(onTapTemplates)];
+    _tabButtons = @[homeTab, tutTab, projTab, tmplTab];
 
     UIStackView *tabStack = [[UIStackView alloc] initWithArrangedSubviews:@[homeTab, tutTab, centerSpacer, projTab, tmplTab]];
     tabStack.translatesAutoresizingMaskIntoConstraints = NO;
     tabStack.axis = UILayoutConstraintAxisHorizontal;
     tabStack.distribution = UIStackViewDistributionFillEqually;
-    [tabBar addSubview:tabStack];
+    [_bottomTabBarChrome addSubview:tabStack];
 
     UIButton *addFAB = [UIButton buttonWithType:UIButtonTypeSystem];
     addFAB.translatesAutoresizingMaskIntoConstraints = NO;
@@ -645,81 +823,82 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     [addFAB setImage:[UIImage systemImageNamed:@"plus" withConfiguration:plusCfg] forState:UIControlStateNormal];
     addFAB.tintColor = [UIColor whiteColor];
     [addFAB addTarget:self action:@selector(onTapCreate) forControlEvents:UIControlEventTouchUpInside];
-    [tabBar addSubview:addFAB];
+    [_bottomTabBarChrome addSubview:addFAB];
 
     [NSLayoutConstraint activateConstraints:@[
-        // Top bar
-        [topBar.topAnchor constraintEqualToAnchor:safe.topAnchor constant:4.0],
-        [topBar.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
-        [topBar.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16.0],
-        [topBar.heightAnchor constraintEqualToConstant:44.0],
+        // Top bar chrome
+        [_topBarChrome.topAnchor constraintEqualToAnchor:self.topAnchor],
+        [_topBarChrome.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_topBarChrome.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_topBarChrome.bottomAnchor constraintEqualToAnchor:safe.topAnchor constant:48.0],
 
-        [logoView.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor],
-        [logoView.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
-        [logoView.widthAnchor constraintEqualToConstant:32.0],
-        [logoView.heightAnchor constraintEqualToConstant:32.0],
+        [_sectionTitleLabel.leadingAnchor constraintEqualToAnchor:_topBarChrome.leadingAnchor constant:16.0],
+        [_sectionTitleLabel.bottomAnchor constraintEqualToAnchor:_topBarChrome.bottomAnchor constant:-8.0],
 
-        [brandLabel.leadingAnchor constraintEqualToAnchor:logoView.trailingAnchor constant:10.0],
-        [brandLabel.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
-
-        [settingsBtn.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor],
-        [settingsBtn.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [settingsBtn.trailingAnchor constraintEqualToAnchor:_topBarChrome.trailingAnchor constant:-16.0],
+        [settingsBtn.bottomAnchor constraintEqualToAnchor:_topBarChrome.bottomAnchor constant:-8.0],
         [settingsBtn.widthAnchor constraintEqualToConstant:30.0],
         [settingsBtn.heightAnchor constraintEqualToConstant:30.0],
 
         [profileBtn.trailingAnchor constraintEqualToAnchor:settingsBtn.leadingAnchor constant:-10.0],
-        [profileBtn.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [profileBtn.centerYAnchor constraintEqualToAnchor:settingsBtn.centerYAnchor],
         [profileBtn.widthAnchor constraintEqualToConstant:30.0],
         [profileBtn.heightAnchor constraintEqualToConstant:30.0],
 
         [_importButton.trailingAnchor constraintEqualToAnchor:profileBtn.leadingAnchor constant:-12.0],
-        [_importButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [_importButton.centerYAnchor constraintEqualToAnchor:settingsBtn.centerYAnchor],
         [_importButton.heightAnchor constraintEqualToConstant:32.0],
 
-        // Quick Actions
-        [quickHeader.topAnchor constraintEqualToAnchor:topBar.bottomAnchor constant:16.0],
-        [quickHeader.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
+        // Home content panel (between Top Bar and Bottom Tab Bar)
+        [_homeContentView.topAnchor constraintEqualToAnchor:_topBarChrome.bottomAnchor],
+        [_homeContentView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_homeContentView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_homeContentView.bottomAnchor constraintEqualToAnchor:_bottomTabBarChrome.topAnchor],
+
+        [quickHeader.topAnchor constraintEqualToAnchor:_homeContentView.topAnchor constant:10.0],
+        [quickHeader.leadingAnchor constraintEqualToAnchor:_homeContentView.leadingAnchor constant:16.0],
 
         [quickRow.topAnchor constraintEqualToAnchor:quickHeader.bottomAnchor constant:12.0],
-        [quickRow.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
-        [quickRow.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16.0],
+        [quickRow.leadingAnchor constraintEqualToAnchor:_homeContentView.leadingAnchor constant:16.0],
+        [quickRow.trailingAnchor constraintEqualToAnchor:_homeContentView.trailingAnchor constant:-16.0],
 
-        // Recent Projects
         [recentHeader.topAnchor constraintEqualToAnchor:quickRow.bottomAnchor constant:22.0],
-        [recentHeader.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
+        [recentHeader.leadingAnchor constraintEqualToAnchor:_homeContentView.leadingAnchor constant:16.0],
 
         [seeAllBtn.centerYAnchor constraintEqualToAnchor:recentHeader.centerYAnchor],
-        [seeAllBtn.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16.0],
+        [seeAllBtn.trailingAnchor constraintEqualToAnchor:_homeContentView.trailingAnchor constant:-16.0],
 
         [_projectsGrid.topAnchor constraintEqualToAnchor:recentHeader.bottomAnchor constant:12.0],
-        [_projectsGrid.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-        [_projectsGrid.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        [_projectsGrid.bottomAnchor constraintEqualToAnchor:tabBar.topAnchor],
+        [_projectsGrid.leadingAnchor constraintEqualToAnchor:_homeContentView.leadingAnchor],
+        [_projectsGrid.trailingAnchor constraintEqualToAnchor:_homeContentView.trailingAnchor],
+        [_projectsGrid.bottomAnchor constraintEqualToAnchor:_homeContentView.bottomAnchor],
 
         [_emptyLabel.centerXAnchor constraintEqualToAnchor:_projectsGrid.centerXAnchor],
         [_emptyLabel.centerYAnchor constraintEqualToAnchor:_projectsGrid.centerYAnchor],
 
-        // Bottom Tab Bar
-        [tabBar.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-        [tabBar.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        [tabBar.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-        [tabBar.topAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-58.0],
+        // Bottom tab bar chrome
+        [_bottomTabBarChrome.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_bottomTabBarChrome.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_bottomTabBarChrome.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+        [_bottomTabBarChrome.topAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-58.0],
 
-        [tabSep.topAnchor constraintEqualToAnchor:tabBar.topAnchor],
-        [tabSep.leadingAnchor constraintEqualToAnchor:tabBar.leadingAnchor],
-        [tabSep.trailingAnchor constraintEqualToAnchor:tabBar.trailingAnchor],
+        [tabSep.topAnchor constraintEqualToAnchor:_bottomTabBarChrome.topAnchor],
+        [tabSep.leadingAnchor constraintEqualToAnchor:_bottomTabBarChrome.leadingAnchor],
+        [tabSep.trailingAnchor constraintEqualToAnchor:_bottomTabBarChrome.trailingAnchor],
         [tabSep.heightAnchor constraintEqualToConstant:1.0],
 
-        [tabStack.topAnchor constraintEqualToAnchor:tabBar.topAnchor],
-        [tabStack.leadingAnchor constraintEqualToAnchor:tabBar.leadingAnchor],
-        [tabStack.trailingAnchor constraintEqualToAnchor:tabBar.trailingAnchor],
+        [tabStack.topAnchor constraintEqualToAnchor:_bottomTabBarChrome.topAnchor],
+        [tabStack.leadingAnchor constraintEqualToAnchor:_bottomTabBarChrome.leadingAnchor],
+        [tabStack.trailingAnchor constraintEqualToAnchor:_bottomTabBarChrome.trailingAnchor],
         [tabStack.heightAnchor constraintEqualToConstant:54.0],
 
-        [addFAB.centerXAnchor constraintEqualToAnchor:tabBar.centerXAnchor],
+        [addFAB.centerXAnchor constraintEqualToAnchor:_bottomTabBarChrome.centerXAnchor],
         [addFAB.centerYAnchor constraintEqualToAnchor:tabStack.centerYAnchor constant:-6.0],
         [addFAB.widthAnchor constraintEqualToConstant:52.0],
         [addFAB.heightAnchor constraintEqualToConstant:52.0],
     ]];
+
+    [self updateTabSelectionVisuals];
 }
 
 - (void)reloadProjects {
@@ -729,45 +908,38 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
             self.projects = scanned;
             self.emptyLabel.hidden = (scanned.count > 0);
             [self.projectsGrid reloadData];
+            [self.refreshControl endRefreshing];
         });
     });
 }
 
-#pragma mark - Actions Wired to Native MainVC
+#pragma mark - Tab & Native Navigation Actions
 
-- (void)showNativeWithReturnPill {
-    self.hidden = YES;
-    if (!self.mainVC || !self.mainVC.view) return;
-    if (!_returnHomePill) {
-        _returnHomePill = [UIButton buttonWithType:UIButtonTypeSystem];
-        _returnHomePill.translatesAutoresizingMaskIntoConstraints = NO;
-        [_returnHomePill setTitle:@"Home+" forState:UIControlStateNormal];
-        _returnHomePill.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
-        [_returnHomePill setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        _returnHomePill.backgroundColor = AMColorAccent();
-        _returnHomePill.layer.cornerRadius = 14.0;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        _returnHomePill.contentEdgeInsets = UIEdgeInsetsMake(5.0, 10.0, 5.0, 10.0);
-#pragma clang diagnostic pop
-        [_returnHomePill addTarget:self action:@selector(onTapHome) forControlEvents:UIControlEventTouchUpInside];
-        [self.mainVC.view addSubview:_returnHomePill];
-        [NSLayoutConstraint activateConstraints:@[
-            [_returnHomePill.trailingAnchor constraintEqualToAnchor:self.mainVC.view.safeAreaLayoutGuide.trailingAnchor constant:-58.0],
-            [_returnHomePill.topAnchor constraintEqualToAnchor:self.mainVC.view.safeAreaLayoutGuide.topAnchor constant:8.0],
-            [_returnHomePill.heightAnchor constraintEqualToConstant:28.0],
-        ]];
+- (void)switchToTab:(AMTabIndex)tab nativeColumn:(NSInteger)nativeCol {
+    self.selectedTab = tab;
+    [self updateTabSelectionVisuals];
+
+    if (tab == AMTabHome) {
+        self.homeContentView.hidden = NO;
+        [self reloadProjects];
+        AMTriggerNativeTabColumn(self.mainVC, 0);
+    } else {
+        self.homeContentView.hidden = YES;
+        AMTriggerNativeTabColumn(self.mainVC, nativeCol);
+        // Dark-theme the newly switched native content immediately and after SwiftUI layout settles
+        AMApplyDarkThemeToViewTree(self.mainVC.view, self, 0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            AMApplyDarkThemeToViewTree(self.mainVC.view, self, 0);
+            [self.mainVC.view bringSubviewToFront:self];
+        });
     }
-    _returnHomePill.hidden = NO;
-    [self.mainVC.view bringSubviewToFront:_returnHomePill];
+    [self.mainVC.view bringSubviewToFront:self];
 }
 
-- (void)onTapHome {
-    self.hidden = NO;
-    if (_returnHomePill) _returnHomePill.hidden = YES;
-    [self.mainVC.view bringSubviewToFront:self];
-    [self reloadProjects];
-}
+- (void)onTapHome      { [self switchToTab:AMTabHome nativeColumn:0]; }
+- (void)onTapTutorials { [self switchToTab:AMTabTutorials nativeColumn:1]; }
+- (void)onTapProjects  { [self switchToTab:AMTabProjects nativeColumn:3]; }
+- (void)onTapTemplates { [self switchToTab:AMTabTemplates nativeColumn:4]; }
 
 - (void)onTapCreate {
     SEL sel = NSSelectorFromString(@"onTapAdd:");
@@ -788,18 +960,6 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
     if ([self.mainVC respondsToSelector:sel]) {
         ((void (*)(id, SEL, id))objc_msgSend)(self.mainVC, sel, self);
     }
-}
-
-- (void)onTapTutorials {
-    [self showNativeWithReturnPill];
-}
-
-- (void)onTapProjects {
-    [self showNativeWithReturnPill];
-}
-
-- (void)onTapTemplates {
-    [self showNativeWithReturnPill];
 }
 
 #pragma mark - Import Menu & Pickers
@@ -958,33 +1118,40 @@ static NSArray<AMRecentProjectItem *> *AMScanLocalProjects(void) {
 
 @end
 
-#pragma mark - MainVC Hooks
+#pragma mark - MainVC Hooks & Global Dark Theme Attachment
 
-static void AMInstallRedesignedHomeUI(UIViewController *vc) {
+static void AMInstallDarkShell(UIViewController *vc) {
     if (!vc || !vc.view) return;
     if (@available(iOS 13.0, *)) {
         vc.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        vc.navigationController.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        if (vc.view.window) {
+            vc.view.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            vc.view.window.backgroundColor = AMColorBg();
+        }
     }
 
-    AMHomeOverlayView *existing = objc_getAssociatedObject(vc, kAMHomeOverlayKey);
-    if (existing) {
-        [existing reloadProjects];
+    AMDarkShellView *shell = objc_getAssociatedObject(vc, kAMDarkShellKey);
+    if (shell) {
+        AMApplyDarkThemeToViewTree(vc.view, shell, 0);
+        [vc.view bringSubviewToFront:shell];
+        [shell reloadProjects];
         return;
     }
 
-    AMHomeOverlayView *overlay = [[AMHomeOverlayView alloc] initWithMainVC:vc];
-    [vc.view addSubview:overlay];
-    [vc.view bringSubviewToFront:overlay];
+    shell = [[AMDarkShellView alloc] initWithMainVC:vc];
+    [vc.view addSubview:shell];
+    [vc.view bringSubviewToFront:shell];
 
     [NSLayoutConstraint activateConstraints:@[
-        [overlay.topAnchor constraintEqualToAnchor:vc.view.topAnchor],
-        [overlay.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor],
-        [overlay.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor],
-        [overlay.bottomAnchor constraintEqualToAnchor:vc.view.bottomAnchor],
+        [shell.topAnchor constraintEqualToAnchor:vc.view.topAnchor],
+        [shell.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor],
+        [shell.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor],
+        [shell.bottomAnchor constraintEqualToAnchor:vc.view.bottomAnchor],
     ]];
 
-    objc_setAssociatedObject(vc, kAMHomeOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(vc, kAMImportCoordinatorKey, overlay, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(vc, kAMDarkShellKey, shell, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    AMApplyDarkThemeToViewTree(vc.view, shell, 0);
 }
 
 static void AMHookedMainVCViewDidLoad(id self, SEL _cmd) {
@@ -992,7 +1159,7 @@ static void AMHookedMainVCViewDidLoad(id self, SEL _cmd) {
         ((void (*)(id, SEL))gOrigMainVCViewDidLoad)(self, _cmd);
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        AMInstallRedesignedHomeUI((UIViewController *)self);
+        AMInstallDarkShell((UIViewController *)self);
     });
 }
 
@@ -1000,32 +1167,24 @@ static void AMHookedMainVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (gOrigMainVCViewWillAppear) {
         ((void (*)(id, SEL, BOOL))gOrigMainVCViewWillAppear)(self, _cmd, animated);
     }
-    AMInstallRedesignedHomeUI((UIViewController *)self);
-    AMHomeOverlayView *overlay = objc_getAssociatedObject(self, kAMHomeOverlayKey);
-    if (overlay && !overlay.hidden) {
-        [((UIViewController *)self).view bringSubviewToFront:overlay];
-        [overlay reloadProjects];
-    }
+    AMInstallDarkShell((UIViewController *)self);
 }
 
 static void AMHookedMainVCViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (gOrigMainVCViewDidAppear) {
         ((void (*)(id, SEL, BOOL))gOrigMainVCViewDidAppear)(self, _cmd, animated);
     }
-    AMInstallRedesignedHomeUI((UIViewController *)self);
-    AMHomeOverlayView *overlay = objc_getAssociatedObject(self, kAMHomeOverlayKey);
-    if (overlay && !overlay.hidden) {
-        [((UIViewController *)self).view bringSubviewToFront:overlay];
-    }
+    AMInstallDarkShell((UIViewController *)self);
 }
 
 static void AMHookedMainVCViewDidLayoutSubviews(id self, SEL _cmd) {
     if (gOrigMainVCViewDidLayoutSubviews) {
         ((void (*)(id, SEL))gOrigMainVCViewDidLayoutSubviews)(self, _cmd);
     }
-    AMHomeOverlayView *overlay = objc_getAssociatedObject(self, kAMHomeOverlayKey);
-    if (overlay && !overlay.hidden) {
-        [((UIViewController *)self).view bringSubviewToFront:overlay];
+    AMDarkShellView *shell = objc_getAssociatedObject(self, kAMDarkShellKey);
+    if (shell) {
+        AMApplyDarkThemeToViewTree(((UIViewController *)self).view, shell, 0);
+        [((UIViewController *)self).view bringSubviewToFront:shell];
     }
 }
 
@@ -1048,7 +1207,7 @@ static UIViewController *AMFindHostMainVC(UIViewController *root) {
 }
 
 static void AMEnsureAttachedToActiveWindow(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIWindow *win = nil;
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
@@ -1071,7 +1230,7 @@ static void AMEnsureAttachedToActiveWindow(void) {
             target = ((UINavigationController *)win.rootViewController).viewControllers.firstObject;
         }
         if (!target) target = win.rootViewController;
-        AMInstallRedesignedHomeUI(target);
+        AMInstallDarkShell(target);
     });
 }
 
