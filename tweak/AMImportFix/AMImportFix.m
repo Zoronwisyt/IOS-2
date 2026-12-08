@@ -184,17 +184,23 @@ static NSURL *AMPrepareImportFile(NSURL *pickedURL, NSError **outError) {
     return destURL;
 }
 
-#pragma mark - Native Project Opener Bridge (Direct Swift ABI Call to 0x100244ed8 + 0x100507f78)
+#pragma mark - Native Project Opener Bridge (Direct Swift ABI Call to 0x100244ed8 + MainVC ProjectOpenDelegate)
 // Verified on Alight Motion 6.2.60 (Build 869), ARM64, UUID 83b26e67defe3ddb9f91482e576a3570:
 //   0x1025b2098 : Foundation.URL type metadata accessor
 //   0x1025b2020 : Foundation.URL._unconditionallyBridgeFromObjectiveC(_:)
 //   0x1003c5d54 : AlightMotion.SceneInfo type metadata accessor
 //   0x100244ed8 : FileManagerExt loadSceneInfo(url:isElement:) throws -> SceneInfo
-//   0x100507f78 : openProject(sceneInfo:) throws -> ()
+//   0x1025bb68c : swift_getObjectType
+//   0x102ca7804 : ProjectOpenDelegate protocol descriptor
+//   0x1025bb440 : swift_conformsToProtocol
 //   0x1025bb56c : swift_errorRelease
 
-static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL, NSString **outReason) {
+static BOOL AMDirectOpenSceneFromURL(UIViewController *mainVC, NSURL *fileURL, NSString **outReason) {
 #if defined(__arm64__) || defined(__aarch64__)
+    if (!mainVC) {
+        if (outReason) *outReason = @"MainVC is nil";
+        return NO;
+    }
     if (!fileURL || !fileURL.isFileURL) {
         if (outReason) *outReason = @"Invalid file URL";
         return NO;
@@ -209,12 +215,28 @@ static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL, NSString **outReason) {
     uintptr_t fnURLBridge     = (uintptr_t)(0x1025b2020ULL + slide);
     uintptr_t fnSceneInfoMeta = (uintptr_t)(0x1003c5d54ULL + slide);
     uintptr_t fnLoadSceneInfo = (uintptr_t)(0x100244ed8ULL + slide);
-    uintptr_t fnOpenProject   = (uintptr_t)(0x100507f78ULL + slide);
+    uintptr_t fnGetObjType    = (uintptr_t)(0x1025bb68cULL + slide);
+    uintptr_t protoDesc       = (uintptr_t)(0x102ca7804ULL + slide);
+    uintptr_t fnConforms      = (uintptr_t)(0x1025bb440ULL + slide);
     uintptr_t fnErrRelease    = (uintptr_t)(0x1025bb56cULL + slide);
 
     typedef void *(*MetadataAccessorFn)(uintptr_t);
+    typedef void *(*GetObjTypeFn)(void *);
+    typedef void *(*ConformsFn)(void *, void *);
     typedef void  (*VWTDestroyFn)(void *, void *);
     typedef void  (*ErrReleaseFn)(void *);
+
+    void *mainVCType = ((GetObjTypeFn)fnGetObjType)((__bridge void *)mainVC);
+    void *witnessTable = mainVCType ? ((ConformsFn)fnConforms)(mainVCType, (void *)protoDesc) : NULL;
+    if (!witnessTable) {
+        if (outReason) *outReason = [NSString stringWithFormat:@"%@ does not conform to ProjectOpenDelegate", NSStringFromClass([mainVC class])];
+        return NO;
+    }
+    uintptr_t fnOpenDelegate = *(uintptr_t *)((uintptr_t)witnessTable + 8);
+    if (!fnOpenDelegate) {
+        if (outReason) *outReason = @"ProjectOpenDelegate witness method is nil";
+        return NO;
+    }
 
     void *urlMeta = ((MetadataAccessorFn)fnURLMeta)(0);
     void *sceneMeta = ((MetadataAccessorFn)fnSceneInfoMeta)(0);
@@ -271,7 +293,6 @@ static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL, NSString **outReason) {
         loadErr = r_x21;
     }
 
-    // Destroy urlBuf via VWT
     VWTDestroyFn urlDestroy = *(VWTDestroyFn *)(urlVWT + 0x08);
     if (urlDestroy) urlDestroy(urlBuf, urlMeta);
     free(urlBuf);
@@ -283,41 +304,38 @@ static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL, NSString **outReason) {
         return NO;
     }
 
-    // 3. Open SceneInfo directly into ProjectEditVC on MainNC (x0 = sceneBuf, x21 = 0 -> swifterror in x21)
-    void *openErr = NULL;
+    // 3. Call MainVC's ProjectOpenDelegate.openProject directly (exact sequence from 0x100508124..0x100508148)
     {
         register void *r_x0 __asm__("x0") = sceneBuf;
-        register void *r_x21 __asm__("x21") = NULL;
-        register uintptr_t r_fn __asm__("x16") = fnOpenProject;
+        register uintptr_t r_x1 __asm__("x1") = 0;
+        register uintptr_t r_x2 __asm__("x2") = 1;
+        register uintptr_t r_x3 __asm__("x3") = 0;
+        register uintptr_t r_x4 __asm__("x4") = 0;
+        register uintptr_t r_x5 __asm__("x5") = 0;
+        register void *r_x6 __asm__("x6") = mainVCType;
+        register void *r_x7 __asm__("x7") = witnessTable;
+        register void *r_x20 __asm__("x20") = (__bridge void *)mainVC;
+        register uintptr_t r_fn __asm__("x16") = fnOpenDelegate;
         __asm__ volatile(
-            "blr %2\n"
-            : "+r"(r_x0), "+r"(r_x21)
+            "blr %9\n"
+            : "+r"(r_x0), "+r"(r_x1), "+r"(r_x2), "+r"(r_x3), "+r"(r_x4), "+r"(r_x5), "+r"(r_x6), "+r"(r_x7), "+r"(r_x20)
             : "r"(r_fn)
-            : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "memory", "cc"
+            : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "memory", "cc"
         );
-        openErr = r_x21;
     }
 
-    // Destroy sceneBuf via VWT
     VWTDestroyFn sceneDestroy = *(VWTDestroyFn *)(sceneVWT + 0x08);
     if (sceneDestroy) sceneDestroy(sceneBuf, sceneMeta);
     free(sceneBuf);
-
-    if (openErr != NULL) {
-        ((ErrReleaseFn)fnErrRelease)(openErr);
-        if (outReason) *outReason = @"openProject threw error (MainNC / ProjectOpenDelegate)";
-        return NO;
-    }
     return YES;
 #else
-    (void)fileURL;
+    (void)mainVC; (void)fileURL;
     if (outReason) *outReason = @"Unsupported architecture";
     return NO;
 #endif
 }
 
 static BOOL AMOpenNativeProject(UIViewController *mainVC, UIView *skipShell, NSString *title, NSURL *fileURL, NSString **outReason) {
-    (void)mainVC;
     (void)skipShell;
     (void)title;
     if (!fileURL) {
@@ -327,7 +345,7 @@ static BOOL AMOpenNativeProject(UIViewController *mainVC, UIView *skipShell, NSS
 
     NSString *ext = fileURL.pathExtension.lowercaseString;
     if ([ext isEqualToString:@"xml"]) {
-        return AMDirectOpenSceneFromURL(fileURL, outReason);
+        return AMDirectOpenSceneFromURL(mainVC, fileURL, outReason);
     }
     return AMRouteURLToAppDelegate(fileURL);
 }
