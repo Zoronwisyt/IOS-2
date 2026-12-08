@@ -33,8 +33,9 @@ jobs:
             -Wall -Wextra \
             -framework UIKit \
             -framework Foundation \
+            -framework CoreGraphics \
+            -framework QuartzCore \
             -framework UniformTypeIdentifiers \
-            -lobjc \
             tweak/AMImportFix/AMImportFix.m \
             -o dist/AMImportFix.dylib
           codesign -f -s - dist/AMImportFix.dylib
