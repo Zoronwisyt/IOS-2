@@ -188,20 +188,26 @@ static NSURL *AMPrepareImportFile(NSURL *pickedURL, NSError **outError) {
 // Verified on Alight Motion 6.2.60 (Build 869), ARM64, UUID 83b26e67defe3ddb9f91482e576a3570:
 //   0x1025b2098 : Foundation.URL type metadata accessor
 //   0x1025b2020 : Foundation.URL._unconditionallyBridgeFromObjectiveC(_:)
-//   0x1003c6b10 : AlightMotion.SceneInfo type metadata accessor
+//   0x1003c5d54 : AlightMotion.SceneInfo type metadata accessor
 //   0x100244ed8 : FileManagerExt loadSceneInfo(url:isElement:) throws -> SceneInfo
 //   0x100507f78 : openProject(sceneInfo:) throws -> ()
 //   0x1025bb56c : swift_errorRelease
 
-static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL) {
+static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL, NSString **outReason) {
 #if defined(__arm64__) || defined(__aarch64__)
-    if (!fileURL || !fileURL.isFileURL) return NO;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:fileURL.path]) return NO;
+    if (!fileURL || !fileURL.isFileURL) {
+        if (outReason) *outReason = @"Invalid file URL";
+        return NO;
+    }
+    if (![[NSFileManager defaultManager] fileExistsAtPath:fileURL.path]) {
+        if (outReason) *outReason = [NSString stringWithFormat:@"File missing: %@", fileURL.lastPathComponent];
+        return NO;
+    }
 
     intptr_t slide = _dyld_get_image_vmaddr_slide(0);
     uintptr_t fnURLMeta       = (uintptr_t)(0x1025b2098ULL + slide);
     uintptr_t fnURLBridge     = (uintptr_t)(0x1025b2020ULL + slide);
-    uintptr_t fnSceneInfoMeta = (uintptr_t)(0x1003c6b10ULL + slide);
+    uintptr_t fnSceneInfoMeta = (uintptr_t)(0x1003c5d54ULL + slide);
     uintptr_t fnLoadSceneInfo = (uintptr_t)(0x100244ed8ULL + slide);
     uintptr_t fnOpenProject   = (uintptr_t)(0x100507f78ULL + slide);
     uintptr_t fnErrRelease    = (uintptr_t)(0x1025bb56cULL + slide);
@@ -212,19 +218,26 @@ static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL) {
 
     void *urlMeta = ((MetadataAccessorFn)fnURLMeta)(0);
     void *sceneMeta = ((MetadataAccessorFn)fnSceneInfoMeta)(0);
-    if (!urlMeta || !sceneMeta) return NO;
+    if (!urlMeta || !sceneMeta) {
+        if (outReason) *outReason = @"Metadata accessor returned nil";
+        return NO;
+    }
 
     uintptr_t urlVWT = *(uintptr_t *)((uintptr_t)urlMeta - 8);
     uintptr_t sceneVWT = *(uintptr_t *)((uintptr_t)sceneMeta - 8);
     size_t urlSize = *(size_t *)(urlVWT + 0x40);
     size_t sceneSize = *(size_t *)(sceneVWT + 0x40);
-    if (urlSize == 0 || urlSize > 4096 || sceneSize == 0 || sceneSize > 8192) return NO;
+    if (urlSize == 0 || urlSize > 4096 || sceneSize == 0 || sceneSize > 8192) {
+        if (outReason) *outReason = [NSString stringWithFormat:@"Bad VWT size (url=%zu, scene=%zu)", urlSize, sceneSize];
+        return NO;
+    }
 
     void *urlBuf = calloc(1, urlSize + 32);
     void *sceneBuf = calloc(1, sceneSize + 32);
     if (!urlBuf || !sceneBuf) {
         free(urlBuf);
         free(sceneBuf);
+        if (outReason) *outReason = @"Allocation failed";
         return NO;
     }
 
@@ -266,6 +279,7 @@ static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL) {
     if (loadErr != NULL) {
         ((ErrReleaseFn)fnErrRelease)(loadErr);
         free(sceneBuf);
+        if (outReason) *outReason = [NSString stringWithFormat:@"loadSceneInfo threw error for %@", fileURL.lastPathComponent];
         return NO;
     }
 
@@ -291,26 +305,29 @@ static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL) {
 
     if (openErr != NULL) {
         ((ErrReleaseFn)fnErrRelease)(openErr);
+        if (outReason) *outReason = @"openProject threw error (MainNC / ProjectOpenDelegate)";
         return NO;
     }
     return YES;
 #else
     (void)fileURL;
+    if (outReason) *outReason = @"Unsupported architecture";
     return NO;
 #endif
 }
 
-static BOOL AMOpenNativeProject(UIViewController *mainVC, UIView *skipShell, NSString *title, NSURL *fileURL) {
+static BOOL AMOpenNativeProject(UIViewController *mainVC, UIView *skipShell, NSString *title, NSURL *fileURL, NSString **outReason) {
     (void)mainVC;
     (void)skipShell;
     (void)title;
-    if (!fileURL) return NO;
+    if (!fileURL) {
+        if (outReason) *outReason = @"No file URL";
+        return NO;
+    }
 
     NSString *ext = fileURL.pathExtension.lowercaseString;
     if ([ext isEqualToString:@"xml"]) {
-        if (AMDirectOpenSceneFromURL(fileURL)) {
-            return YES;
-        }
+        return AMDirectOpenSceneFromURL(fileURL, outReason);
     }
     return AMRouteURLToAppDelegate(fileURL);
 }
@@ -1844,8 +1861,9 @@ static NSURL *AMCreateStarterTemplateXML(AMTemplateItem *tmpl) {
 
 - (void)openProjectItem:(AMRecentProjectItem *)item {
     if (!item) return;
-    if (!AMOpenNativeProject(self.mainVC, self, item.title, item.fileURL)) {
-        AMShowAlert(self.mainVC, @"Could Not Open", @"Tap Refresh or open this project from Create/Import.");
+    NSString *reason = nil;
+    if (!AMOpenNativeProject(self.mainVC, self, item.title, item.fileURL, &reason)) {
+        AMShowAlert(self.mainVC, @"Could Not Open Project", reason ?: @"Unknown error opening project.");
     }
 }
 
