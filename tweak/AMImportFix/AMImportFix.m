@@ -21,6 +21,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <mach-o/dyld.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -183,127 +184,135 @@ static NSURL *AMPrepareImportFile(NSURL *pickedURL, NSError **outError) {
     return destURL;
 }
 
-#pragma mark - Native Project Opener Bridge (Opens Real Projects in ProjectEditVC)
+#pragma mark - Native Project Opener Bridge (Direct Swift ABI Call to 0x100244ed8 + 0x100507f78)
+// Verified on Alight Motion 6.2.60 (Build 869), ARM64, UUID 83b26e67defe3ddb9f91482e576a3570:
+//   0x1025b2098 : Foundation.URL type metadata accessor
+//   0x1025b2020 : Foundation.URL._unconditionallyBridgeFromObjectiveC(_:)
+//   0x1003c6b10 : AlightMotion.SceneInfo type metadata accessor
+//   0x100244ed8 : FileManagerExt loadSceneInfo(url:isElement:) throws -> SceneInfo
+//   0x100507f78 : openProject(sceneInfo:) throws -> ()
+//   0x1025bb56c : swift_errorRelease
 
-static BOOL AMViewSubtreeContainsTitle(UIView *v, NSString *targetTitle, int depth) {
-    if (!v || depth > 8) return NO;
-    if (v.accessibilityLabel.length > 0 && [v.accessibilityLabel isEqualToString:targetTitle]) return YES;
-    if ([v isKindOfClass:[UILabel class]]) {
-        NSString *t = ((UILabel *)v).text;
-        if (t.length > 0 && [t isEqualToString:targetTitle]) return YES;
+static BOOL AMDirectOpenSceneFromURL(NSURL *fileURL) {
+#if defined(__arm64__) || defined(__aarch64__)
+    if (!fileURL || !fileURL.isFileURL) return NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:fileURL.path]) return NO;
+
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    uintptr_t fnURLMeta       = (uintptr_t)(0x1025b2098ULL + slide);
+    uintptr_t fnURLBridge     = (uintptr_t)(0x1025b2020ULL + slide);
+    uintptr_t fnSceneInfoMeta = (uintptr_t)(0x1003c6b10ULL + slide);
+    uintptr_t fnLoadSceneInfo = (uintptr_t)(0x100244ed8ULL + slide);
+    uintptr_t fnOpenProject   = (uintptr_t)(0x100507f78ULL + slide);
+    uintptr_t fnErrRelease    = (uintptr_t)(0x1025bb56cULL + slide);
+
+    typedef void *(*MetadataAccessorFn)(uintptr_t);
+    typedef void  (*VWTDestroyFn)(void *, void *);
+    typedef void  (*ErrReleaseFn)(void *);
+
+    void *urlMeta = ((MetadataAccessorFn)fnURLMeta)(0);
+    void *sceneMeta = ((MetadataAccessorFn)fnSceneInfoMeta)(0);
+    if (!urlMeta || !sceneMeta) return NO;
+
+    uintptr_t urlVWT = *(uintptr_t *)((uintptr_t)urlMeta - 8);
+    uintptr_t sceneVWT = *(uintptr_t *)((uintptr_t)sceneMeta - 8);
+    size_t urlSize = *(size_t *)(urlVWT + 0x40);
+    size_t sceneSize = *(size_t *)(sceneVWT + 0x40);
+    if (urlSize == 0 || urlSize > 4096 || sceneSize == 0 || sceneSize > 8192) return NO;
+
+    void *urlBuf = calloc(1, urlSize + 32);
+    void *sceneBuf = calloc(1, sceneSize + 32);
+    if (!urlBuf || !sceneBuf) {
+        free(urlBuf);
+        free(sceneBuf);
+        return NO;
     }
-    for (UIView *sub in v.subviews) {
-        if (AMViewSubtreeContainsTitle(sub, targetTitle, depth + 1)) return YES;
+
+    // 1. Bridge NSURL -> Swift Foundation.URL into urlBuf (x8 = urlBuf, x0 = fileURL)
+    {
+        register void *r_x0 __asm__("x0") = (__bridge void *)fileURL;
+        register void *r_x8 __asm__("x8") = urlBuf;
+        register uintptr_t r_fn __asm__("x16") = fnURLBridge;
+        __asm__ volatile(
+            "blr %2\n"
+            : "+r"(r_x0), "+r"(r_x8)
+            : "r"(r_fn)
+            : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "memory", "cc"
+        );
     }
+
+    // 2. Parse SceneInfo from Swift URL (x8 = sceneBuf, x0 = urlBuf, x1 = 0, x21 = 0 -> swifterror in x21)
+    void *loadErr = NULL;
+    {
+        register void *r_x0 __asm__("x0") = urlBuf;
+        register uintptr_t r_x1 __asm__("x1") = 0;
+        register void *r_x8 __asm__("x8") = sceneBuf;
+        register void *r_x21 __asm__("x21") = NULL;
+        register uintptr_t r_fn __asm__("x16") = fnLoadSceneInfo;
+        __asm__ volatile(
+            "blr %4\n"
+            : "+r"(r_x0), "+r"(r_x1), "+r"(r_x8), "+r"(r_x21)
+            : "r"(r_fn)
+            : "x2", "x3", "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "memory", "cc"
+        );
+        loadErr = r_x21;
+    }
+
+    // Destroy urlBuf via VWT
+    VWTDestroyFn urlDestroy = *(VWTDestroyFn *)(urlVWT + 0x08);
+    if (urlDestroy) urlDestroy(urlBuf, urlMeta);
+    free(urlBuf);
+
+    if (loadErr != NULL) {
+        ((ErrReleaseFn)fnErrRelease)(loadErr);
+        free(sceneBuf);
+        return NO;
+    }
+
+    // 3. Open SceneInfo directly into ProjectEditVC on MainNC (x0 = sceneBuf, x21 = 0 -> swifterror in x21)
+    void *openErr = NULL;
+    {
+        register void *r_x0 __asm__("x0") = sceneBuf;
+        register void *r_x21 __asm__("x21") = NULL;
+        register uintptr_t r_fn __asm__("x16") = fnOpenProject;
+        __asm__ volatile(
+            "blr %2\n"
+            : "+r"(r_x0), "+r"(r_x21)
+            : "r"(r_fn)
+            : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "memory", "cc"
+        );
+        openErr = r_x21;
+    }
+
+    // Destroy sceneBuf via VWT
+    VWTDestroyFn sceneDestroy = *(VWTDestroyFn *)(sceneVWT + 0x08);
+    if (sceneDestroy) sceneDestroy(sceneBuf, sceneMeta);
+    free(sceneBuf);
+
+    if (openErr != NULL) {
+        ((ErrReleaseFn)fnErrRelease)(openErr);
+        return NO;
+    }
+    return YES;
+#else
+    (void)fileURL;
     return NO;
-}
-
-static BOOL AMActivateNativeSwiftUIProjectRow(UIView *root, UIView *skipShell, NSString *title) {
-    if (!root || title.length == 0) return NO;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
-    while (queue.count > 0) {
-        UIView *cur = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        if (cur == skipShell) continue;
-
-        // Check accessibilityElements (SwiftUI exposes Buttons as accessibilityElements on _UIHostingView)
-        NSInteger aCount = [cur accessibilityElementCount];
-        if (aCount > 0 && aCount < 500) {
-            for (NSInteger i = 0; i < aCount; i++) {
-                id elem = [cur accessibilityElementAtIndex:i];
-                if (!elem) continue;
-                NSString *label = [elem respondsToSelector:@selector(accessibilityLabel)] ? [elem accessibilityLabel] : nil;
-                if (label.length > 0 && ([label isEqualToString:title] || [label containsString:title])) {
-                    if ([elem respondsToSelector:@selector(accessibilityActivate)]) {
-                        if ([elem accessibilityActivate]) return YES;
-                    }
-                }
-            }
-        }
-
-        if (cur.accessibilityLabel.length > 0 && ([cur.accessibilityLabel isEqualToString:title] || [cur.accessibilityLabel containsString:title])) {
-            if ([cur isKindOfClass:[UIControl class]]) {
-                [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
-                return YES;
-            }
-            if ([cur accessibilityActivate]) return YES;
-        }
-
-        if ([cur isKindOfClass:[UICollectionViewCell class]] || [cur isKindOfClass:[UITableViewCell class]]) {
-            if (AMViewSubtreeContainsTitle(cur, title, 0)) {
-                UIView *parent = cur.superview;
-                while (parent && ![parent isKindOfClass:[UICollectionView class]] && ![parent isKindOfClass:[UITableView class]]) {
-                    parent = parent.superview;
-                }
-                if ([parent isKindOfClass:[UICollectionView class]]) {
-                    UICollectionView *cv = (UICollectionView *)parent;
-                    NSIndexPath *ip = [cv indexPathForCell:(UICollectionViewCell *)cur];
-                    if (ip && [cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
-                        [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
-                        return YES;
-                    }
-                } else if ([parent isKindOfClass:[UITableView class]]) {
-                    UITableView *tv = (UITableView *)parent;
-                    NSIndexPath *ip = [tv indexPathForCell:(UITableViewCell *)cur];
-                    if (ip && [tv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
-                        [tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
-                        return YES;
-                    }
-                }
-            }
-        }
-
-        for (UIView *sub in cur.subviews) {
-            if (sub != skipShell) [queue addObject:sub];
-        }
-    }
-    return NO;
-}
-
-static UIViewController *AMFindChildOfClass(UIViewController *root, Class cls) {
-    if (!root || !cls) return nil;
-    if ([root isKindOfClass:cls]) return root;
-    for (UIViewController *c in root.childViewControllers) {
-        UIViewController *f = AMFindChildOfClass(c, cls);
-        if (f) return f;
-    }
-    return nil;
+#endif
 }
 
 static BOOL AMOpenNativeProject(UIViewController *mainVC, UIView *skipShell, NSString *title, NSURL *fileURL) {
-    if (!mainVC) return NO;
+    (void)mainVC;
+    (void)skipShell;
+    (void)title;
+    if (!fileURL) return NO;
 
-    // 1. Try native _TtC12AlightMotion10ProjectsVC collectionView:didSelectItemAtIndexPath:
-    Class projectsVCCls = objc_getClass("_TtC12AlightMotion10ProjectsVC");
-    UIViewController *pvc = AMFindChildOfClass(mainVC, projectsVCCls);
-    if (pvc) {
-        SEL cvSel = NSSelectorFromString(@"pCollectionView");
-        if ([pvc respondsToSelector:cvSel]) {
-            UICollectionView *cv = ((UICollectionView *(*)(id, SEL))objc_msgSend)(pvc, cvSel);
-            if ([cv isKindOfClass:[UICollectionView class]]) {
-                for (UICollectionViewCell *cell in cv.visibleCells) {
-                    if (AMViewSubtreeContainsTitle(cell, title, 0)) {
-                        NSIndexPath *ip = [cv indexPathForCell:cell];
-                        if (ip) {
-                            [pvc performSelector:@selector(collectionView:didSelectItemAtIndexPath:) withObject:cv withObject:ip];
-                            return YES;
-                        }
-                    }
-                }
-            }
+    NSString *ext = fileURL.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"xml"]) {
+        if (AMDirectOpenSceneFromURL(fileURL)) {
+            return YES;
         }
     }
-
-    // 2. Try activating the matching project row in Alight Motion's underlying SwiftUI Homepage / ProjectList
-    if (AMActivateNativeSwiftUIProjectRow(mainVC.view, skipShell, title)) {
-        return YES;
-    }
-
-    // 3. Fallback: route fileURL to AppDelegate (handles standalone .amproj/.xml files)
-    if (fileURL) {
-        return AMRouteURLToAppDelegate(fileURL);
-    }
-    return NO;
+    return AMRouteURLToAppDelegate(fileURL);
 }
 
 #pragma mark - Models
