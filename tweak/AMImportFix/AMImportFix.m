@@ -34,7 +34,20 @@ static IMP gOrigMainVCViewDidLayoutSubviews = NULL;
 static IMP gOrigVCPresentVC = NULL;
 static IMP gOrigAppDelegateOpenURL = NULL;
 static IMP gOrigAppDelegateContinueUA = NULL;
+static IMP gOrigReqSetHeader = NULL;
+static IMP gOrigReqAddHeader = NULL;
+static IMP gOrigReqSetAllHeaders = NULL;
+static IMP gOrigSessionDataTask = NULL;
+static IMP gOrigSessionDataTaskComp = NULL;
+static IMP gOrigSessionDownloadTask = NULL;
+static IMP gOrigSessionDownloadTaskComp = NULL;
 static CFTimeInterval gAMLinkImportActiveUntil = 0.0;
+
+// Cached Firebase anonymous ID token for sideloaded Cloud Functions (prevents HTTP 500 "INTERNAL")
+static NSString *gAMOrigBundleID = @"com.alightcreative.motion";
+static NSString *gAMAnonIDToken = nil;
+static CFAbsoluteTime gAMAnonTokenExpiry = 0.0;
+static NSObject *gAMTokenLock = nil;
 
 typedef NS_ENUM(NSInteger, AMTabIndex) {
     AMTabHome = 0,
@@ -173,7 +186,190 @@ static NSURL *AMNormalizeAlightLink(NSString *rawText) {
     return url;
 }
 
-static BOOL AMRouteURLToAppDelegate(NSURL *url) {
+static NSString *AMFirebaseAPIKey(void) {
+    static NSString *cachedKey = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *plistPath = [[NSBundle mainBundle] pathForResource:@"GoogleService-Info" ofType:@"plist"];
+        if (plistPath) {
+            NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+            NSString *k = dict[@"API_KEY"];
+            if ([k isKindOfClass:[NSString class]] && k.length > 10) {
+                cachedKey = [k copy];
+            }
+        }
+        if (!cachedKey) {
+            // Verified API_KEY from GoogleService-Info.plist in Alight Motion 6.2.60 (Build 869)
+            cachedKey = @"AIzaSyCVtn-wKgkQmkVclv4iV4Vm8gK95InfFHQ";
+        }
+    });
+    return cachedKey;
+}
+
+static NSString *AMGetCachedAnonToken(void) {
+    @synchronized (gAMTokenLock) {
+        if (gAMAnonIDToken.length > 0 && CFAbsoluteTimeGetCurrent() < (gAMAnonTokenExpiry - 120.0)) {
+            return gAMAnonIDToken;
+        }
+    }
+    return nil;
+}
+
+static void AMFetchAnonTokenAsync(void (^ _Nullable completion)(NSString * _Nullable token)) {
+    NSString *existing = AMGetCachedAnonToken();
+    if (existing) {
+        if (completion) completion(existing);
+        return;
+    }
+
+    NSString *apiKey = AMFirebaseAPIKey();
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=%@", apiKey]];
+    if (!url) {
+        if (completion) completion(nil);
+        return;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 8.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:gAMOrigBundleID forHTTPHeaderField:@"X-Ios-Bundle-Identifier"];
+    req.HTTPBody = [@"{\"returnSecureToken\":true}" dataUsingEncoding:NSUTF8StringEncoding];
+
+    NSURLSession *sess = [NSURLSession sharedSession];
+    NSURLSessionDataTask *task = nil;
+    void (^handler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+        (void)response;
+        NSString *tok = nil;
+        if (!error && data.length > 0) {
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([json isKindOfClass:[NSDictionary class]]) {
+                NSString *idToken = json[@"idToken"];
+                NSString *expStr = json[@"expiresIn"];
+                if ([idToken isKindOfClass:[NSString class]] && idToken.length > 20) {
+                    double ttl = ([expStr isKindOfClass:[NSString class]] && expStr.doubleValue > 60.0) ? expStr.doubleValue : 3600.0;
+                    @synchronized (gAMTokenLock) {
+                        gAMAnonIDToken = [idToken copy];
+                        gAMAnonTokenExpiry = CFAbsoluteTimeGetCurrent() + ttl;
+                    }
+                    tok = idToken;
+                }
+            }
+        }
+        if (completion) completion(tok);
+    };
+
+    if (gOrigSessionDataTaskComp) {
+        task = ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigSessionDataTaskComp)(
+            sess, @selector(dataTaskWithRequest:completionHandler:), req, handler);
+    } else {
+        task = [sess dataTaskWithRequest:req completionHandler:handler];
+    }
+    [task resume];
+}
+
+static NSString *AMGetOrFetchAnonTokenSyncIfBg(void) {
+    NSString *tok = AMGetCachedAnonToken();
+    if (tok) return tok;
+
+    if ([NSThread isMainThread]) {
+        // Never block main thread; trigger async prefetch and return stale token if any
+        AMFetchAnonTokenAsync(nil);
+        @synchronized (gAMTokenLock) { return gAMAnonIDToken; }
+    }
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSString *fetched = nil;
+    AMFetchAnonTokenAsync(^(NSString * _Nullable t) {
+        fetched = t;
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
+    if (fetched.length > 0) return fetched;
+    @synchronized (gAMTokenLock) { return gAMAnonIDToken; }
+}
+
+static NSURLRequest *AMRewriteFirebaseRequest(NSURLRequest *request) {
+    if (!request || !request.URL) return request;
+    NSString *host = request.URL.host.lowercaseString ?: @"";
+    BOOL isCloudFunc = [host hasSuffix:@"cloudfunctions.net"];
+    BOOL isStorage = [host isEqualToString:@"firebasestorage.googleapis.com"];
+    BOOL isGoogleAPI = [host hasSuffix:@"googleapis.com"] || [host hasSuffix:@"firebaseio.com"] || [host hasSuffix:@"firebaseapp.com"];
+    if (!isCloudFunc && !isStorage && !isGoogleAPI) return request;
+
+    NSMutableURLRequest *mut = [request mutableCopy];
+    // Always spoof original bundle ID so Google API key restrictions accept sideloaded builds
+    NSString *existingBid = [mut valueForHTTPHeaderField:@"X-Ios-Bundle-Identifier"];
+    if (isCloudFunc || isStorage || (existingBid && ![existingBid isEqualToString:gAMOrigBundleID])) {
+        [mut setValue:gAMOrigBundleID forHTTPHeaderField:@"X-Ios-Bundle-Identifier"];
+    }
+
+    // Inject anonymous Firebase ID token when Authorization is absent (fixes HTTP 500 "INTERNAL" on getProjectMetadata/requestProjectDownload)
+    if ((isCloudFunc || isStorage) && [mut valueForHTTPHeaderField:@"Authorization"].length == 0) {
+        NSString *tok = AMGetOrFetchAnonTokenSyncIfBg();
+        if (tok.length > 0) {
+            NSString *prefix = isStorage ? @"Firebase " : @"Bearer ";
+            [mut setValue:[prefix stringByAppendingString:tok] forHTTPHeaderField:@"Authorization"];
+        }
+    }
+    return mut;
+}
+
+static void AMHookedReqSetHeader(id self, SEL _cmd, NSString *value, NSString *field) {
+    if (field && [field caseInsensitiveCompare:@"X-Ios-Bundle-Identifier"] == NSOrderedSame && value.length > 0) {
+        value = gAMOrigBundleID;
+    }
+    if (gOrigReqSetHeader) {
+        ((void (*)(id, SEL, NSString *, NSString *))gOrigReqSetHeader)(self, _cmd, value, field);
+    }
+}
+
+static void AMHookedReqAddHeader(id self, SEL _cmd, NSString *value, NSString *field) {
+    if (field && [field caseInsensitiveCompare:@"X-Ios-Bundle-Identifier"] == NSOrderedSame && value.length > 0) {
+        value = gAMOrigBundleID;
+    }
+    if (gOrigReqAddHeader) {
+        ((void (*)(id, SEL, NSString *, NSString *))gOrigReqAddHeader)(self, _cmd, value, field);
+    }
+}
+
+static void AMHookedReqSetAllHeaders(id self, SEL _cmd, NSDictionary<NSString *, NSString *> *headers) {
+    if (headers) {
+        NSMutableDictionary<NSString *, NSString *> *fixed = nil;
+        for (NSString *k in headers) {
+            if ([k caseInsensitiveCompare:@"X-Ios-Bundle-Identifier"] == NSOrderedSame) {
+                if (!fixed) fixed = [headers mutableCopy];
+                fixed[k] = gAMOrigBundleID;
+            }
+        }
+        if (fixed) headers = fixed;
+    }
+    if (gOrigReqSetAllHeaders) {
+        ((void (*)(id, SEL, NSDictionary<NSString *, NSString *> *))gOrigReqSetAllHeaders)(self, _cmd, headers);
+    }
+}
+
+static NSURLSessionDataTask *AMHookedSessionDataTask(id self, SEL _cmd, NSURLRequest *request) {
+    NSURLRequest *rewritten = AMRewriteFirebaseRequest(request);
+    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))gOrigSessionDataTask)(self, _cmd, rewritten);
+}
+
+static NSURLSessionDataTask *AMHookedSessionDataTaskComp(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+    NSURLRequest *rewritten = AMRewriteFirebaseRequest(request);
+    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigSessionDataTaskComp)(self, _cmd, rewritten, completionHandler);
+}
+
+static NSURLSessionDownloadTask *AMHookedSessionDownloadTask(id self, SEL _cmd, NSURLRequest *request) {
+    NSURLRequest *rewritten = AMRewriteFirebaseRequest(request);
+    return ((NSURLSessionDownloadTask *(*)(id, SEL, NSURLRequest *))gOrigSessionDownloadTask)(self, _cmd, rewritten);
+}
+
+static NSURLSessionDownloadTask *AMHookedSessionDownloadTaskComp(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSURL *, NSURLResponse *, NSError *)) {
+    NSURLRequest *rewritten = AMRewriteFirebaseRequest(request);
+    return ((NSURLSessionDownloadTask *(*)(id, SEL, NSURLRequest *, void (^)(NSURL *, NSURLResponse *, NSError *)))gOrigSessionDownloadTaskComp)(self, _cmd, rewritten, completionHandler);
+}
+
+static BOOL AMRouteURLToAppDelegateNow(NSURL *url) {
     if (!url) return NO;
     UIApplication *app = [UIApplication sharedApplication];
     id<UIApplicationDelegate> delegate = app.delegate;
@@ -212,6 +408,24 @@ static BOOL AMRouteURLToAppDelegate(NSURL *url) {
         }
     }
     return NO;
+}
+
+static BOOL AMRouteURLToAppDelegate(NSURL *url) {
+    if (!url) return NO;
+    if (AMIsAlightLinkURL(url)) {
+        AMMarkLinkImportActive(15.0);
+        // Ensure anonymous Firebase ID token is ready before Cloud Functions run (prevents HTTP 500 "INTERNAL")
+        if (!AMGetCachedAnonToken()) {
+            AMFetchAnonTokenAsync(^(NSString * _Nullable token) {
+                (void)token;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    AMRouteURLToAppDelegateNow(url);
+                });
+            });
+            return YES;
+        }
+    }
+    return AMRouteURLToAppDelegateNow(url);
 }
 
 static NSURL *AMPrepareImportFile(NSURL *pickedURL, NSError **outError) {
@@ -2284,6 +2498,35 @@ static void AMEnsureAttachedToActiveWindow(void) {
 
 __attribute__((constructor))
 static void AMImportFixInit(void) {
+    gAMTokenLock = [[NSObject alloc] init];
+
+    // Spoof X-Ios-Bundle-Identifier -> com.alightcreative.motion on Firebase/Google requests
+    Class reqCls = [NSMutableURLRequest class];
+    Method mSetH = class_getInstanceMethod(reqCls, @selector(setValue:forHTTPHeaderField:));
+    if (mSetH) gOrigReqSetHeader = method_setImplementation(mSetH, (IMP)AMHookedReqSetHeader);
+    Method mAddH = class_getInstanceMethod(reqCls, @selector(addValue:forHTTPHeaderField:));
+    if (mAddH) gOrigReqAddHeader = method_setImplementation(mAddH, (IMP)AMHookedReqAddHeader);
+    Method mAllH = class_getInstanceMethod(reqCls, @selector(setAllHTTPHeaderFields:));
+    if (mAllH) gOrigReqSetAllHeaders = method_setImplementation(mAllH, (IMP)AMHookedReqSetAllHeaders);
+
+    // Swizzle concrete NSURLSession class (__NSURLSessionLocal on iOS) to inject anon Firebase Bearer token
+    Class sessCls = object_getClass([NSURLSession sharedSession]);
+    if (sessCls) {
+        Method mDT = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:));
+        if (mDT) gOrigSessionDataTask = method_setImplementation(mDT, (IMP)AMHookedSessionDataTask);
+        Method mDTC = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:));
+        if (mDTC) gOrigSessionDataTaskComp = method_setImplementation(mDTC, (IMP)AMHookedSessionDataTaskComp);
+        Method mDL = class_getInstanceMethod(sessCls, @selector(downloadTaskWithRequest:));
+        if (mDL) gOrigSessionDownloadTask = method_setImplementation(mDL, (IMP)AMHookedSessionDownloadTask);
+        Method mDLC = class_getInstanceMethod(sessCls, @selector(downloadTaskWithRequest:completionHandler:));
+        if (mDLC) gOrigSessionDownloadTaskComp = method_setImplementation(mDLC, (IMP)AMHookedSessionDownloadTaskComp);
+    }
+
+    // Pre-warm anonymous Firebase ID token in background at launch
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        AMFetchAnonTokenAsync(nil);
+    });
+
     Class mainVCCls = objc_getClass("_TtC12AlightMotion6MainVC");
     if (mainVCCls) {
         Method mLoad = class_getInstanceMethod(mainVCCls, @selector(viewDidLoad));
