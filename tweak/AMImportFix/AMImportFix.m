@@ -49,6 +49,50 @@ static NSString *gAMAnonIDToken = nil;
 static CFAbsoluteTime gAMAnonTokenExpiry = 0.0;
 static NSObject *gAMTokenLock = nil;
 
+// In-memory ring-buffer debug logger (viewable from top-left "Logs" button)
+static NSMutableArray<NSString *> *gAMLogLines = nil;
+static NSObject *gAMLogLock = nil;
+
+static void AMLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void AMLog(NSString *fmt, ...) {
+    if (!fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+
+    static NSDateFormatter *df = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss.SSS";
+    });
+    NSString *line = [NSString stringWithFormat:@"[%@] %@", [df stringFromDate:[NSDate date]], msg];
+    if (!gAMLogLock) gAMLogLock = [[NSObject alloc] init];
+    @synchronized (gAMLogLock) {
+        if (!gAMLogLines) gAMLogLines = [NSMutableArray arrayWithCapacity:300];
+        [gAMLogLines addObject:line];
+        if (gAMLogLines.count > 400) {
+            [gAMLogLines removeObjectsInRange:NSMakeRange(0, gAMLogLines.count - 400)];
+        }
+    }
+}
+
+static NSString *AMGetAllLogsText(void) {
+    if (!gAMLogLock) return @"(no logs yet)";
+    @synchronized (gAMLogLock) {
+        if (gAMLogLines.count == 0) return @"(no logs yet)";
+        return [gAMLogLines componentsJoinedByString:@"\n"];
+    }
+}
+
+static void AMClearLogs(void) {
+    if (!gAMLogLock) return;
+    @synchronized (gAMLogLock) {
+        [gAMLogLines removeAllObjects];
+    }
+}
+
 typedef NS_ENUM(NSInteger, AMTabIndex) {
     AMTabHome = 0,
     AMTabTutorials = 1,
@@ -239,7 +283,7 @@ static void AMFetchAnonTokenAsync(void (^ _Nullable completion)(NSString * _Null
     NSURLSession *sess = [NSURLSession sharedSession];
     NSURLSessionDataTask *task = nil;
     void (^handler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        (void)response;
+        NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : -1;
         NSString *tok = nil;
         if (!error && data.length > 0) {
             NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -253,8 +297,14 @@ static void AMFetchAnonTokenAsync(void (^ _Nullable completion)(NSString * _Null
                         gAMAnonTokenExpiry = CFAbsoluteTimeGetCurrent() + ttl;
                     }
                     tok = idToken;
+                    AMLog(@"AnonToken OK (HTTP %ld, len=%lu, ttl=%.0fs)", (long)code, (unsigned long)tok.length, ttl);
+                } else {
+                    NSString *body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+                    AMLog(@"AnonToken missing idToken (HTTP %ld): %@", (long)code, [body substringToIndex:MIN(body.length, (NSUInteger)180)]);
                 }
             }
+        } else {
+            AMLog(@"AnonToken ERR (HTTP %ld): %@", (long)code, error.localizedDescription ?: @"empty");
         }
         if (completion) completion(tok);
     };
@@ -305,12 +355,22 @@ static NSURLRequest *AMRewriteFirebaseRequest(NSURLRequest *request) {
     }
 
     // Inject anonymous Firebase ID token when Authorization is absent (fixes HTTP 500 "INTERNAL" on getProjectMetadata/requestProjectDownload)
+    BOOL injectedAuth = NO;
     if ((isCloudFunc || isStorage) && [mut valueForHTTPHeaderField:@"Authorization"].length == 0) {
         NSString *tok = AMGetOrFetchAnonTokenSyncIfBg();
         if (tok.length > 0) {
             NSString *prefix = isStorage ? @"Firebase " : @"Bearer ";
             [mut setValue:[prefix stringByAppendingString:tok] forHTTPHeaderField:@"Authorization"];
+            injectedAuth = YES;
         }
+    }
+    if (isCloudFunc || isStorage) {
+        AMLog(@"HTTP %@ %@%@ [authInjected=%d, hasAuth=%d]",
+              mut.HTTPMethod ?: @"GET",
+              host,
+              request.URL.path ?: @"",
+              injectedAuth ? 1 : 0,
+              [mut valueForHTTPHeaderField:@"Authorization"].length > 0 ? 1 : 0);
     }
     return mut;
 }
@@ -380,6 +440,7 @@ static BOOL AMRouteURLToAppDelegateNow(NSURL *url) {
     }
 
     NSString *scheme = url.scheme.lowercaseString;
+    AMLog(@"RouteURLNow: %@", url.absoluteString);
     if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) {
         if ([delegate respondsToSelector:@selector(application:continueUserActivity:restorationHandler:)]) {
             NSUserActivity *activity = [[NSUserActivity alloc] initWithActivityType:NSUserActivityTypeBrowsingWeb];
@@ -389,12 +450,15 @@ static BOOL AMRouteURLToAppDelegateNow(NSURL *url) {
                               restorationHandler:^(NSArray<id<UIUserActivityRestoring>> * _Nullable restorableObjects) {
                                   (void)restorableObjects;
                               }];
+            AMLog(@"  continueUserActivity -> %d", handled ? 1 : 0);
             if (handled) return YES;
         }
     }
 
     if ([delegate respondsToSelector:@selector(application:openURL:options:)]) {
-        if ([delegate application:app openURL:url options:@{}]) {
+        BOOL handledOpen = [delegate application:app openURL:url options:@{}];
+        AMLog(@"  openURL -> %d", handledOpen ? 1 : 0);
+        if (handledOpen) {
             return YES;
         }
         // Fallback: convert canonical https://alightcreative.com/am/share/... into native scheme
@@ -402,11 +466,14 @@ static BOOL AMRouteURLToAppDelegateNow(NSURL *url) {
         NSRange r = [abs rangeOfString:@"alightcreative.com/am/share/" options:NSCaseInsensitiveSearch];
         if (r.location != NSNotFound && ![scheme isEqualToString:@"com.alightcreative.motion"]) {
             NSURL *schemeURL = [NSURL URLWithString:[@"com.alightcreative.motion://" stringByAppendingString:[abs substringFromIndex:r.location]]];
-            if (schemeURL && [delegate application:app openURL:schemeURL options:@{}]) {
+            BOOL handledScheme = (schemeURL && [delegate application:app openURL:schemeURL options:@{}]);
+            AMLog(@"  openURL(scheme fallback) -> %d", handledScheme ? 1 : 0);
+            if (handledScheme) {
                 return YES;
             }
         }
     }
+    AMLog(@"  RouteURLNow FAILED for %@", url.absoluteString);
     return NO;
 }
 
@@ -1227,6 +1294,11 @@ static NSURL *AMCreateStarterTemplateXML(AMTemplateItem *tmpl) {
     _headerTitleLabel.font = [UIFont systemFontOfSize:22.0 weight:UIFontWeightBold];
     _headerTitleLabel.textColor = AMColorTextPrimary();
 
+    UIButton *logsBtn = [self makePillButton:@"Logs" bg:AMColorElevated() fg:AMColorAmber() action:@selector(onTapLogs)];
+    logsBtn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    logsBtn.layer.borderWidth = 1.0;
+    logsBtn.layer.borderColor = [AMColorAmber() colorWithAlphaComponent:0.45].CGColor;
+
     _importButton = [self makePillButton:@"Import" bg:AMColorAccent() fg:[UIColor whiteColor] action:@selector(presentImportMenu)];
 
     UIImageSymbolConfiguration *barIconCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
@@ -1243,6 +1315,7 @@ static NSURL *AMCreateStarterTemplateXML(AMTemplateItem *tmpl) {
     [settingsBtn addTarget:self action:@selector(onTapSettings) forControlEvents:UIControlEventTouchUpInside];
 
     [topBar addSubview:_headerTitleLabel];
+    [topBar addSubview:logsBtn];
     [topBar addSubview:_importButton];
     [topBar addSubview:profileBtn];
     [topBar addSubview:settingsBtn];
@@ -1296,6 +1369,10 @@ static NSURL *AMCreateStarterTemplateXML(AMTemplateItem *tmpl) {
 
         [_headerTitleLabel.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor constant:16.0],
         [_headerTitleLabel.bottomAnchor constraintEqualToAnchor:topBar.bottomAnchor constant:-8.0],
+
+        [logsBtn.leadingAnchor constraintEqualToAnchor:_headerTitleLabel.trailingAnchor constant:10.0],
+        [logsBtn.centerYAnchor constraintEqualToAnchor:_headerTitleLabel.centerYAnchor],
+        [logsBtn.heightAnchor constraintEqualToConstant:28.0],
 
         [settingsBtn.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor constant:-16.0],
         [settingsBtn.bottomAnchor constraintEqualToAnchor:topBar.bottomAnchor constant:-8.0],
@@ -2045,10 +2122,181 @@ static NSURL *AMCreateStarterTemplateXML(AMTemplateItem *tmpl) {
 - (void)onQuickTutorials { [self selectTab:AMTabTutorials]; }
 - (void)onQuickProjects  { [self selectTab:AMTabProjects]; }
 
+- (void)onTapLogs {
+    UIViewController *host = self.mainVC;
+    if (!host) return;
+    UIViewController *logVC = [[UIViewController alloc] init];
+    logVC.view.backgroundColor = AMColorBg();
+    if (@available(iOS 13.0, *)) {
+        logVC.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    }
+
+    UILayoutGuide *safe = logVC.view.safeAreaLayoutGuide;
+    UILabel *titleLbl = [[UILabel alloc] init];
+    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLbl.text = @"AMImportFix Logs";
+    titleLbl.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
+    titleLbl.textColor = AMColorTextPrimary();
+
+    UITextView *tv = [[UITextView alloc] init];
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
+    tv.backgroundColor = AMColorCard();
+    tv.textColor = AMColorAccent();
+    tv.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
+    tv.editable = NO;
+    tv.layer.cornerRadius = 12.0;
+    tv.layer.borderWidth = 1.0;
+    tv.layer.borderColor = AMColorBorder().CGColor;
+    tv.text = AMGetAllLogsText();
+
+    __weak UIViewController *weakLogVC = logVC;
+    __weak UITextView *weakTV = tv;
+
+    UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    copyBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [copyBtn setTitle:@"Copy" forState:UIControlStateNormal];
+    copyBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [copyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    copyBtn.backgroundColor = AMColorAccent();
+    copyBtn.layer.cornerRadius = 10.0;
+    [copyBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        (void)a;
+        [UIPasteboard generalPasteboard].string = AMGetAllLogsText();
+        [copyBtn setTitle:@"Copied!" forState:UIControlStateNormal];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [copyBtn setTitle:@"Copy" forState:UIControlStateNormal];
+        });
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *clearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    clearBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [clearBtn setTitle:@"Clear" forState:UIControlStateNormal];
+    clearBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [clearBtn setTitleColor:AMColorAmber() forState:UIControlStateNormal];
+    clearBtn.backgroundColor = AMColorElevated();
+    clearBtn.layer.cornerRadius = 10.0;
+    [clearBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        (void)a;
+        AMClearLogs();
+        weakTV.text = AMGetAllLogsText();
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [closeBtn setTitle:@"Done" forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [closeBtn setTitleColor:AMColorTextPrimary() forState:UIControlStateNormal];
+    closeBtn.backgroundColor = AMColorElevated();
+    closeBtn.layer.cornerRadius = 10.0;
+    [closeBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull a) {
+        (void)a;
+        [weakLogVC dismissViewControllerAnimated:YES completion:nil];
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[copyBtn, clearBtn, closeBtn]];
+    btnRow.translatesAutoresizingMaskIntoConstraints = NO;
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.spacing = 8.0;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+
+    [logVC.view addSubview:titleLbl];
+    [logVC.view addSubview:btnRow];
+    [logVC.view addSubview:tv];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [titleLbl.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16.0],
+        [titleLbl.leadingAnchor constraintEqualToAnchor:logVC.view.leadingAnchor constant:16.0],
+        [titleLbl.trailingAnchor constraintEqualToAnchor:logVC.view.trailingAnchor constant:-16.0],
+
+        [btnRow.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:10.0],
+        [btnRow.leadingAnchor constraintEqualToAnchor:logVC.view.leadingAnchor constant:16.0],
+        [btnRow.trailingAnchor constraintEqualToAnchor:logVC.view.trailingAnchor constant:-16.0],
+        [btnRow.heightAnchor constraintEqualToConstant:36.0],
+
+        [tv.topAnchor constraintEqualToAnchor:btnRow.bottomAnchor constant:12.0],
+        [tv.leadingAnchor constraintEqualToAnchor:logVC.view.leadingAnchor constant:12.0],
+        [tv.trailingAnchor constraintEqualToAnchor:logVC.view.trailingAnchor constant:-12.0],
+        [tv.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12.0],
+    ]];
+
+    logVC.modalPresentationStyle = UIModalPresentationPageSheet;
+    [AMTopMostViewController(host) presentViewController:logVC animated:YES completion:^{
+        if (tv.text.length > 0) {
+            [tv scrollRangeToVisible:NSMakeRange(tv.text.length - 1, 1)];
+        }
+    }];
+}
+
+- (void)presentFallbackNewProjectSheet {
+    UIViewController *host = self.mainVC;
+    if (!host) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"New Project"
+                                                                   message:@"Choose a canvas preset to create and open immediately."
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    NSArray<NSDictionary *> *presets = @[
+        @{@"t": @"9:16 Vertical (1080x1920 • 60fps)", @"w": @1080, @"h": @1920, @"fps": @60},
+        @{@"t": @"16:9 Widescreen (1920x1080 • 60fps)", @"w": @1920, @"h": @1080, @"fps": @60},
+        @{@"t": @"1:1 Square (1080x1080 • 60fps)", @"w": @1080, @"h": @1080, @"fps": @60},
+        @{@"t": @"4:5 Portrait (1080x1350 • 60fps)", @"w": @1080, @"h": @1350, @"fps": @60},
+    ];
+    for (NSDictionary *p in presets) {
+        [sheet addAction:[UIAlertAction actionWithTitle:p[@"t"] style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            AMTemplateItem *ti = [[AMTemplateItem alloc] init];
+            ti.title = [NSString stringWithFormat:@"New Project %ld", (long)(weakSelf.allProjects.count + 1)];
+            ti.width = [p[@"w"] integerValue];
+            ti.height = [p[@"h"] integerValue];
+            ti.fps = [p[@"fps"] integerValue];
+            NSURL *xmlURL = AMCreateStarterTemplateXML(ti);
+            AMLog(@"FallbackNewProject XML: %@", xmlURL.path ?: @"nil");
+            if (xmlURL) {
+                NSString *reason = nil;
+                BOOL ok = AMDirectOpenSceneFromURL(weakSelf.mainVC, xmlURL, &reason);
+                AMLog(@"FallbackNewProject AMDirectOpenSceneFromURL -> %d (%@)", ok ? 1 : 0, reason ?: @"ok");
+                if (!ok) AMShowAlert(weakSelf.mainVC, @"Could Not Open Project", reason ?: @"Unknown error");
+                [weakSelf reloadProjects];
+            }
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(self.bounds.size.width / 2.0, self.bounds.size.height - 60.0, 1, 1);
+    }
+    [AMTopMostViewController(host) presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)onTapCreate {
+    UIViewController *host = self.mainVC;
     SEL sel = NSSelectorFromString(@"onTapAdd:");
-    if ([self.mainVC respondsToSelector:sel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(self.mainVC, sel, self);
+    AMLog(@"onTapCreate: host=%@ responds=%d presented=%@",
+          NSStringFromClass([host class]),
+          [host respondsToSelector:sel] ? 1 : 0,
+          host.presentedViewController ? NSStringFromClass([host.presentedViewController class]) : @"nil");
+    if (!host) return;
+
+    void (^invokeAdd)(void) = ^{
+        if ([host respondsToSelector:sel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(host, sel, self);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                BOOL hasPresented = (host.presentedViewController != nil) || (host.navigationController.topViewController != host);
+                AMLog(@"onTapCreate post-check: presented=%@ navTop=%@",
+                      host.presentedViewController ? NSStringFromClass([host.presentedViewController class]) : @"nil",
+                      host.navigationController ? NSStringFromClass([host.navigationController.topViewController class]) : @"nil");
+                if (!hasPresented) {
+                    [self presentFallbackNewProjectSheet];
+                }
+            });
+        } else {
+            [self presentFallbackNewProjectSheet];
+        }
+    };
+
+    if (host.presentedViewController) {
+        [host dismissViewControllerAnimated:NO completion:invokeAdd];
+    } else {
+        invokeAdd();
     }
 }
 
@@ -2255,9 +2503,16 @@ static NSURL *AMCreateStarterTemplateXML(AMTemplateItem *tmpl) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Import" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
         (void)a;
-        NSURL *url = AMNormalizeAlightLink(alert.textFields.firstObject.text);
+        NSString *raw = alert.textFields.firstObject.text ?: @"";
+        NSURL *url = AMNormalizeAlightLink(raw);
+        AMLog(@"LinkPrompt tap Import: raw=%@ normalized=%@", raw, url.absoluteString ?: @"nil");
         if (!url) { AMShowAlert(host, @"Invalid Link", @"Please enter a valid Alight Motion project URL."); return; }
-        if (!AMRouteURLToAppDelegate(url)) { AMShowAlert(host, @"Import Failed", @"Alight Motion could not open that link."); }
+        // Defer routing until UIAlertController dismissal finishes so UIKit never drops Alight Motion's native import modal
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!AMRouteURLToAppDelegate(url)) {
+                AMShowAlert(host, @"Import Failed", @"Alight Motion could not open that link. Tap Logs at top-left for details.");
+            }
+        });
     }]];
     [AMTopMostViewController(host) presentViewController:alert animated:YES completion:nil];
 }
@@ -2424,7 +2679,17 @@ static BOOL AMIsSignInOrSignUpPromptVC(UIViewController *vc) {
 }
 
 static void AMHookedVCPresentVC(id self, SEL _cmd, UIViewController *vcToPresent, BOOL flag, void (^completion)(void)) {
-    if (AMIsLinkImportActive() && AMIsSignInOrSignUpPromptVC(vcToPresent)) {
+    NSString *clsName = vcToPresent ? NSStringFromClass([vcToPresent class]) : @"nil";
+    NSString *extra = @"";
+    if ([vcToPresent isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *ac = (UIAlertController *)vcToPresent;
+        extra = [NSString stringWithFormat:@" title=\"%@\" msg=\"%@\"", ac.title ?: @"", ac.message ?: @""];
+    }
+    BOOL linkActive = AMIsLinkImportActive();
+    BOOL blocked = (linkActive && AMIsSignInOrSignUpPromptVC(vcToPresent));
+    AMLog(@"presentVC on %@ -> %@%@ [linkActive=%d blocked=%d]",
+          NSStringFromClass([self class]), clsName, extra, linkActive ? 1 : 0, blocked ? 1 : 0);
+    if (blocked) {
         if (completion) completion();
         return;
     }
@@ -2434,21 +2699,27 @@ static void AMHookedVCPresentVC(id self, SEL _cmd, UIViewController *vcToPresent
 }
 
 static BOOL AMHookedAppDelegateOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
+    AMLog(@"AppDelegate openURL: %@", url.absoluteString ?: @"nil");
     if (AMIsAlightLinkURL(url)) {
         AMMarkLinkImportActive(15.0);
     }
     if (gOrigAppDelegateOpenURL) {
-        return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigAppDelegateOpenURL)(self, _cmd, app, url, options);
+        BOOL r = ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigAppDelegateOpenURL)(self, _cmd, app, url, options);
+        AMLog(@"  orig openURL -> %d", r ? 1 : 0);
+        return r;
     }
     return NO;
 }
 
 static BOOL AMHookedAppDelegateContinueUA(id self, SEL _cmd, UIApplication *app, NSUserActivity *userActivity, void (^restorationHandler)(NSArray<id<UIUserActivityRestoring>> * _Nullable)) {
+    AMLog(@"AppDelegate continueUA: %@", userActivity.webpageURL.absoluteString ?: @"nil");
     if (userActivity.webpageURL && AMIsAlightLinkURL(userActivity.webpageURL)) {
         AMMarkLinkImportActive(15.0);
     }
     if (gOrigAppDelegateContinueUA) {
-        return ((BOOL (*)(id, SEL, UIApplication *, NSUserActivity *, void (^)(NSArray<id<UIUserActivityRestoring>> * _Nullable)))gOrigAppDelegateContinueUA)(self, _cmd, app, userActivity, restorationHandler);
+        BOOL r = ((BOOL (*)(id, SEL, UIApplication *, NSUserActivity *, void (^)(NSArray<id<UIUserActivityRestoring>> * _Nullable)))gOrigAppDelegateContinueUA)(self, _cmd, app, userActivity, restorationHandler);
+        AMLog(@"  orig continueUA -> %d", r ? 1 : 0);
+        return r;
     }
     return NO;
 }
@@ -2499,6 +2770,8 @@ static void AMEnsureAttachedToActiveWindow(void) {
 __attribute__((constructor))
 static void AMImportFixInit(void) {
     gAMTokenLock = [[NSObject alloc] init];
+    gAMLogLock = [[NSObject alloc] init];
+    AMLog(@"AMImportFixInit start (bundle=%@)", [[NSBundle mainBundle] bundleIdentifier] ?: @"nil");
 
     // Spoof X-Ios-Bundle-Identifier -> com.alightcreative.motion on Firebase/Google requests
     Class reqCls = [NSMutableURLRequest class];
@@ -2511,6 +2784,7 @@ static void AMImportFixInit(void) {
 
     // Swizzle concrete NSURLSession class (__NSURLSessionLocal on iOS) to inject anon Firebase Bearer token
     Class sessCls = object_getClass([NSURLSession sharedSession]);
+    AMLog(@"NSURLSession concrete class=%@", sessCls ? NSStringFromClass(sessCls) : @"nil");
     if (sessCls) {
         Method mDT = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:));
         if (mDT) gOrigSessionDataTask = method_setImplementation(mDT, (IMP)AMHookedSessionDataTask);
@@ -2520,6 +2794,9 @@ static void AMImportFixInit(void) {
         if (mDL) gOrigSessionDownloadTask = method_setImplementation(mDL, (IMP)AMHookedSessionDownloadTask);
         Method mDLC = class_getInstanceMethod(sessCls, @selector(downloadTaskWithRequest:completionHandler:));
         if (mDLC) gOrigSessionDownloadTaskComp = method_setImplementation(mDLC, (IMP)AMHookedSessionDownloadTaskComp);
+        AMLog(@"NSURLSession hooks: dt=%d dtc=%d dl=%d dlc=%d",
+              gOrigSessionDataTask != NULL, gOrigSessionDataTaskComp != NULL,
+              gOrigSessionDownloadTask != NULL, gOrigSessionDownloadTaskComp != NULL);
     }
 
     // Pre-warm anonymous Firebase ID token in background at launch
