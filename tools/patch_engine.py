@@ -72,6 +72,20 @@ IMPORT_BINARY_PATCHES = [
         note="Bypass sign_in_required abort when opening project links on sideloaded builds",
     ),
     BinaryPatch(
+        name="link_post_meta_signin_bypass",
+        file_offset=0x269340,
+        expected_bytes=bytes.fromhex("151E0036"),      # tbz w21, #0, #0x100269700
+        replacement_bytes=bytes.fromhex("F0000014"),   # b #0x100269700 -> skip wrong-account/sign_in_required block (0x10026a3b8)
+        note="Bypass post-getProjectMetadata sign_in_required/account-mismatch prompt on link import",
+    ),
+    BinaryPatch(
+        name="link_sub_required_bypass",
+        file_offset=0x269764,
+        expected_bytes=bytes.fromhex("00400036"),      # tbz w0, #0, #0x100269f64 (sub-required-size / sub-required-other)
+        replacement_bytes=bytes.fromhex("1F2003D5"),   # nop -> proceed directly to PackageImporter (0x100323a40)
+        note="Bypass membership_required_for_download(_size) sign-up paywall prompt on link import",
+    ),
+    BinaryPatch(
         name="pkg_compat_preset_bypass",
         file_offset=0x323EF4,
         expected_bytes=bytes.fromhex("C8000036"),      # tbz w8, #0, #0x100323f0c

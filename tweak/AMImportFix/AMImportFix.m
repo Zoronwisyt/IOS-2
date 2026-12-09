@@ -19,6 +19,7 @@
 //       - application:continueUserActivity:restorationHandler: (IMP @ 0x1001ec81c)
 
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <mach-o/dyld.h>
@@ -30,6 +31,10 @@ static IMP gOrigMainVCViewDidLoad = NULL;
 static IMP gOrigMainVCViewWillAppear = NULL;
 static IMP gOrigMainVCViewDidAppear = NULL;
 static IMP gOrigMainVCViewDidLayoutSubviews = NULL;
+static IMP gOrigVCPresentVC = NULL;
+static IMP gOrigAppDelegateOpenURL = NULL;
+static IMP gOrigAppDelegateContinueUA = NULL;
+static CFTimeInterval gAMLinkImportActiveUntil = 0.0;
 
 typedef NS_ENUM(NSInteger, AMTabIndex) {
     AMTabHome = 0,
@@ -79,20 +84,91 @@ static void AMShowAlert(UIViewController *presenter, NSString *title, NSString *
     });
 }
 
-static NSURL *AMNormalizeAlightLink(NSString *rawText) {
-    if (!rawText) return nil;
-    NSString *trimmed = [rawText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+static BOOL AMIsAlightLinkURL(NSURL *url) {
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    NSString *host = url.host.lowercaseString ?: @"";
+    if ([scheme isEqualToString:@"alightmotion"] ||
+        [scheme isEqualToString:@"com.alightcreative.motion"] ||
+        [scheme isEqualToString:@"com.alightcreative.motion.enginefix"]) {
+        return YES;
+    }
+    if ([host isEqualToString:@"alight.link"] ||
+        [host hasSuffix:@".alight.link"] ||
+        [host isEqualToString:@"alight.page.link"] ||
+        [host isEqualToString:@"alightcreative.page.link"] ||
+        [host isEqualToString:@"alightcreativestaging.page.link"] ||
+        [host isEqualToString:@"alightcreative.com"] ||
+        [host isEqualToString:@"www.alightcreative.com"]) {
+        return YES;
+    }
+    return NO;
+}
+
+static void AMMarkLinkImportActive(CFTimeInterval seconds) {
+    CFTimeInterval until = CACurrentMediaTime() + seconds;
+    if (until > gAMLinkImportActiveUntil) {
+        gAMLinkImportActiveUntil = until;
+    }
+}
+
+static BOOL AMIsLinkImportActive(void) {
+    return CACurrentMediaTime() < gAMLinkImportActiveUntil;
+}
+
+static NSString *AMExtractAlightLinkString(NSString *rawText) {
+    if (!rawText || rawText.length == 0) return nil;
+    // Strip zero-width / invisible characters commonly copied from TikTok/YouTube/Discord
+    NSCharacterSet *zwSet = [NSCharacterSet characterSetWithCharactersInString:@"\u200B\u200C\u200D\uFEFF\u2060"];
+    NSString *cleaned = [[rawText componentsSeparatedByCharactersInSet:zwSet] componentsJoinedByString:@""];
+    NSString *trimmed = [cleaned stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0) return nil;
 
-    if ([trimmed hasPrefix:@"alight.link/"] ||
-        [trimmed hasPrefix:@"alight.page.link/"] ||
-        [trimmed hasPrefix:@"alightcreative.page.link/"]) {
+    // Extract first URL or bare Alight domain even if surrounded by caption text
+    static NSRegularExpression *urlRx = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        urlRx = [NSRegularExpression
+            regularExpressionWithPattern:@"((?:https?://|alightmotion://|com\\.alightcreative\\.motion(?:\\.enginefix)?://)[^\\s<>\"'\\)\\]]+|(?:www\\.)?(?:alight\\.link|alight\\.page\\.link|alightcreative\\.page\\.link|alightcreativestaging\\.page\\.link|alightcreative\\.com/am/share)/[^\\s<>\"'\\)\\]]+)"
+                                 options:NSRegularExpressionCaseInsensitive
+                                   error:nil];
+    });
+    NSTextCheckingResult *m = [urlRx firstMatchInString:trimmed options:0 range:NSMakeRange(0, trimmed.length)];
+    NSString *candidate = (m && m.range.location != NSNotFound) ? [trimmed substringWithRange:m.range] : trimmed;
+
+    // Strip trailing sentence punctuation
+    NSCharacterSet *trailPunct = [NSCharacterSet characterSetWithCharactersInString:@".,;:!?)>\"']"];
+    while (candidate.length > 0 && [trailPunct characterIsMember:[candidate characterAtIndex:candidate.length - 1]]) {
+        candidate = [candidate substringToIndex:candidate.length - 1];
+    }
+    return candidate.length > 0 ? candidate : nil;
+}
+
+static NSURL *AMNormalizeAlightLink(NSString *rawText) {
+    NSString *trimmed = AMExtractAlightLinkString(rawText);
+    if (trimmed.length == 0) return nil;
+
+    NSString *lower = trimmed.lowercaseString;
+    if ([lower hasPrefix:@"www.alight.link/"]) {
+        trimmed = [@"https://" stringByAppendingString:[trimmed substringFromIndex:4]];
+    } else if ([lower hasPrefix:@"alight.link/"] ||
+               [lower hasPrefix:@"alight.page.link/"] ||
+               [lower hasPrefix:@"alightcreative.page.link/"] ||
+               [lower hasPrefix:@"alightcreativestaging.page.link/"] ||
+               [lower hasPrefix:@"alightcreative.com/"] ||
+               [lower hasPrefix:@"www.alightcreative.com/"]) {
         trimmed = [@"https://" stringByAppendingString:trimmed];
-    } else if ([trimmed hasPrefix:@"http://alight."]) {
+    } else if ([lower hasPrefix:@"http://alight."] || [lower hasPrefix:@"http://alightcreative."] || [lower hasPrefix:@"http://www.alightcreative."]) {
         trimmed = [trimmed stringByReplacingCharactersInRange:NSMakeRange(0, 7) withString:@"https://"];
+    } else if ([lower hasPrefix:@"https://www.alight.link/"]) {
+        trimmed = [@"https://alight.link/" stringByAppendingString:[trimmed substringFromIndex:24]];
     }
 
     NSURL *url = [NSURL URLWithString:trimmed];
+    if (!url) {
+        NSString *encoded = [trimmed stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLFragmentAllowedCharacterSet]];
+        if (encoded) url = [NSURL URLWithString:encoded];
+    }
     if (!url || !url.scheme) return nil;
     return url;
 }
@@ -102,6 +178,10 @@ static BOOL AMRouteURLToAppDelegate(NSURL *url) {
     UIApplication *app = [UIApplication sharedApplication];
     id<UIApplicationDelegate> delegate = app.delegate;
     if (!delegate) return NO;
+
+    if (AMIsAlightLinkURL(url)) {
+        AMMarkLinkImportActive(15.0);
+    }
 
     NSString *scheme = url.scheme.lowercaseString;
     if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) {
@@ -118,7 +198,18 @@ static BOOL AMRouteURLToAppDelegate(NSURL *url) {
     }
 
     if ([delegate respondsToSelector:@selector(application:openURL:options:)]) {
-        return [delegate application:app openURL:url options:@{}];
+        if ([delegate application:app openURL:url options:@{}]) {
+            return YES;
+        }
+        // Fallback: convert canonical https://alightcreative.com/am/share/... into native scheme
+        NSString *abs = url.absoluteString;
+        NSRange r = [abs rangeOfString:@"alightcreative.com/am/share/" options:NSCaseInsensitiveSearch];
+        if (r.location != NSNotFound && ![scheme isEqualToString:@"com.alightcreative.motion"]) {
+            NSURL *schemeURL = [NSURL URLWithString:[@"com.alightcreative.motion://" stringByAppendingString:[abs substringFromIndex:r.location]]];
+            if (schemeURL && [delegate application:app openURL:schemeURL options:@{}]) {
+                return YES;
+            }
+        }
     }
     return NO;
 }
@@ -1937,14 +2028,15 @@ static NSURL *AMCreateStarterTemplateXML(AMTemplateItem *tmpl) {
                                                                    message:@"Paste an alight.link, alight.page.link, or alightmotion:// project link."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     NSString *clip = [UIPasteboard generalPasteboard].string;
-    BOOL clipLooksValid = (clip.length > 0 && ([clip containsString:@"alight.link"] || [clip containsString:@"page.link"] || [clip hasPrefix:@"alightmotion://"]));
+    NSURL *clipURL = AMNormalizeAlightLink(clip);
+    BOOL clipLooksValid = (clipURL != nil && AMIsAlightLinkURL(clipURL));
     [alert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
         tf.placeholder = @"https://alight.link/...";
         tf.keyboardType = UIKeyboardTypeURL;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-        if (clipLooksValid) tf.text = [clip stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (clipLooksValid) tf.text = clipURL.absoluteString;
     }];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Import" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
@@ -2080,7 +2172,71 @@ static void AMHookedMainVCViewDidAppear(id self, SEL _cmd, BOOL animated) {
 static void AMHookedMainVCViewDidLayoutSubviews(id self, SEL _cmd) {
     if (gOrigMainVCViewDidLayoutSubviews) ((void (*)(id, SEL))gOrigMainVCViewDidLayoutSubviews)(self, _cmd);
     AMStudioShellView *shell = objc_getAssociatedObject(self, kAMStudioShellKey);
-    if (shell) [((UIViewController *)self).view bringSubviewToFront:shell];
+    if (shell && !AMIsLinkImportActive()) {
+        [((UIViewController *)self).view bringSubviewToFront:shell];
+    }
+}
+
+static BOOL AMIsSignInOrSignUpPromptVC(UIViewController *vc) {
+    if (!vc) return NO;
+    NSString *clsName = NSStringFromClass([vc class]) ?: @"";
+    if ([clsName containsString:@"LoginViewController"] ||
+        [clsName containsString:@"FUIAuth"] ||
+        [clsName containsString:@"FUIPasswordSignUp"] ||
+        [clsName containsString:@"FUIPasswordSignIn"] ||
+        [clsName containsString:@"SignIn"] ||
+        [clsName containsString:@"SignUp"]) {
+        return YES;
+    }
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UIViewController *root = ((UINavigationController *)vc).viewControllers.firstObject;
+        if (root && AMIsSignInOrSignUpPromptVC(root)) return YES;
+    }
+    if ([vc isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *ac = (UIAlertController *)vc;
+        NSString *combined = [NSString stringWithFormat:@"%@ %@", ac.title ?: @"", ac.message ?: @""].lowercaseString;
+        if ([combined containsString:@"sign-in required"] ||
+            [combined containsString:@"sign in required"] ||
+            [combined containsString:@"must be signed in"] ||
+            [combined containsString:@"must sign in to import"] ||
+            [combined containsString:@"create account"] ||
+            [combined containsString:@"sign up"] ||
+            [combined containsString:@"account mismatch"] ||
+            [combined containsString:@"membership is required to download"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void AMHookedVCPresentVC(id self, SEL _cmd, UIViewController *vcToPresent, BOOL flag, void (^completion)(void)) {
+    if (AMIsLinkImportActive() && AMIsSignInOrSignUpPromptVC(vcToPresent)) {
+        if (completion) completion();
+        return;
+    }
+    if (gOrigVCPresentVC) {
+        ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))gOrigVCPresentVC)(self, _cmd, vcToPresent, flag, completion);
+    }
+}
+
+static BOOL AMHookedAppDelegateOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
+    if (AMIsAlightLinkURL(url)) {
+        AMMarkLinkImportActive(15.0);
+    }
+    if (gOrigAppDelegateOpenURL) {
+        return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gOrigAppDelegateOpenURL)(self, _cmd, app, url, options);
+    }
+    return NO;
+}
+
+static BOOL AMHookedAppDelegateContinueUA(id self, SEL _cmd, UIApplication *app, NSUserActivity *userActivity, void (^restorationHandler)(NSArray<id<UIUserActivityRestoring>> * _Nullable)) {
+    if (userActivity.webpageURL && AMIsAlightLinkURL(userActivity.webpageURL)) {
+        AMMarkLinkImportActive(15.0);
+    }
+    if (gOrigAppDelegateContinueUA) {
+        return ((BOOL (*)(id, SEL, UIApplication *, NSUserActivity *, void (^)(NSArray<id<UIUserActivityRestoring>> * _Nullable)))gOrigAppDelegateContinueUA)(self, _cmd, app, userActivity, restorationHandler);
+    }
+    return NO;
 }
 
 static UIViewController *AMFindHostMainVC(UIViewController *root) {
@@ -2139,6 +2295,17 @@ static void AMImportFixInit(void) {
         Method mLay = class_getInstanceMethod(mainVCCls, @selector(viewDidLayoutSubviews));
         if (mLay) gOrigMainVCViewDidLayoutSubviews = method_setImplementation(mLay, (IMP)AMHookedMainVCViewDidLayoutSubviews);
     }
+    Method mPresent = class_getInstanceMethod([UIViewController class], @selector(presentViewController:animated:completion:));
+    if (mPresent) gOrigVCPresentVC = method_setImplementation(mPresent, (IMP)AMHookedVCPresentVC);
+
+    Class appDelCls = objc_getClass("_TtC12AlightMotion11AppDelegate");
+    if (appDelCls) {
+        Method mOpen = class_getInstanceMethod(appDelCls, @selector(application:openURL:options:));
+        if (mOpen) gOrigAppDelegateOpenURL = method_setImplementation(mOpen, (IMP)AMHookedAppDelegateOpenURL);
+        Method mCont = class_getInstanceMethod(appDelCls, @selector(application:continueUserActivity:restorationHandler:));
+        if (mCont) gOrigAppDelegateContinueUA = method_setImplementation(mCont, (IMP)AMHookedAppDelegateContinueUA);
+    }
+
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]

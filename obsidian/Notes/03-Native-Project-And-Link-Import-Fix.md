@@ -21,8 +21,11 @@ Target binary: `Alight Motion/Payload/AlightMotion.app/AlightMotion`
    - `CFBundleDocumentTypes`, `UTImportedTypeDeclarations`, and `UTExportedTypeDeclarations` were all empty in `Info.plist.6.2.60.869.orig`, preventing iOS Files, AirDrop, Safari, and Share Sheet from opening `.amproj`, `.xml`, `.ampreset`, and `.zip` project files directly into `AppDelegate.application:openURL:options:`.
    - `CFBundleURLSchemes` did not include the sideloaded `com.alightcreative.motion.enginefix` identifier.
 
-2. **Sign-In Gate on Project Package Links (`0x1002637ac`)**:
-   - Before invoking `resolveDynamicLink` (`0x10026406c`), Alight Motion checks the remote config flag `sign_in_disabled_pp_import` (`tbz w8, #0, #0x1002637f4`). On sideloaded builds where Firebase/Apple Sign-In is unavailable, this aborts with `sign_in_required`.
+2. **Sign-In & Membership Sign-Up Gates on Project Package Links (`0x1002637ac`, `0x100269340`, `0x100269764`)**:
+   - `0x1002637ac`: Before invoking `resolveDynamicLink` (`0x10026406c`), Alight Motion checks `sign_in_disabled_pp_import` (`tbz w8, #0, #0x1002637f4`). On sideloaded builds where Firebase/Apple Sign-In is unavailable, this aborts with `sign_in_required` (`importing_project_sign_in_required_desc`).
+   - `0x100269340`: After `getProjectMetadata` returns, `tbz w21, #0, #0x100269700` enters a membership/account-mismatch branch (`0x100269460` -> `0x100269b60` -> `0x10026a3b8`) that presents `sign_in_required` / `sign_in_required_desc`. Patched to unconditional `b #0x100269700` (`f0 00 00 14`).
+   - `0x100269764`: After checking `status == "allowed"`, `tbz w0, #0, #0x100269f64` branches to `"sub-required-size"` (`membership_required_for_download_size`) or `"sub-required-other"` (`membership_required_for_download`) membership sign-up prompts instead of proceeding to `PackageImporter` (`0x100323a40`). Patched to `nop` (`1f 20 03 d5`).
+   - Runtime guard in `tweak/AMImportFix/AMImportFix.m`: Swizzles `UIViewController.presentViewController:animated:completion:` and `AppDelegate`'s `openURL` / `continueUserActivity` to suppress any stray sign-in/sign-up/membership prompts during an active link-import window, extract Alight links cleanly from surrounding text (including `alightcreative.com/am/share/...` and zero-width characters), fall back to `com.alightcreative.motion://`, and prevent `AMStudioShellView` from covering native import subviews.
 
 3. **Strict Version & Effect-ID Compatibility Aborts (`PackageImporter.swift`, `0x100323ef4..0x100323fc0`)**:
    - `0x100323ef4`: Rejects packages containing `"preset"` when a remote flag is off (`w1 = 4`, `alink_incompatible`).
@@ -38,6 +41,8 @@ Target binary: `Alight Motion/Payload/AlightMotion.app/AlightMotion`
 | Patch Name | File Offset | Unslid VA | Original Bytes | Original Insn | Patched Bytes | Patched Insn |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `link_signin_bypass` | `0x2637ac` | `0x1002637ac` | `48 02 00 36` | `tbz w8, #0, #0x1002637f4` | `1f 20 03 d5` | `nop` |
+| `link_post_meta_signin_bypass` | `0x269340` | `0x100269340` | `15 1e 00 36` | `tbz w21, #0, #0x100269700` | `f0 00 00 14` | `b #0x100269700` |
+| `link_sub_required_bypass` | `0x269764` | `0x100269764` | `00 40 00 36` | `tbz w0, #0, #0x100269f64` | `1f 20 03 d5` | `nop` |
 | `pkg_compat_preset_bypass` | `0x323ef4` | `0x100323ef4` | `c8 00 00 36` | `tbz w8, #0, #0x100323f0c` | `1f 20 03 d5` | `nop` |
 | `pkg_compat_maxffver_bypass` | `0x323efc` | `0x100323efc` | `ed 03 00 54` | `b.le #0x100323f78` | `1f 00 00 14` | `b #0x100323f78` |
 | `pkg_compat_effects_bypass` | `0x323f94` | `0x100323f94` | `74 01 00 36` | `tbz w20, #0, #0x100323fc0` | `1f 20 03 d5` | `nop` |
@@ -51,3 +56,14 @@ Target binary: `Alight Motion/Payload/AlightMotion.app/AlightMotion`
 | `_TtC12AlightMotion6MainVC` | `topBar` | `0x100509080` |
 | `_TtC12AlightMotion11AppDelegate` | `application:openURL:options:` | `0x1001ec6f4` |
 | `_TtC12AlightMotion11AppDelegate` | `application:continueUserActivity:restorationHandler:` | `0x1001ec81c` |
+
+## 4. Verified Native Swift Project-Open ABI (`AMDirectOpenSceneFromURL`, Build `6.2.60 (869)`)
+
+| Function / Metadata | Unslid VA | Role |
+| :--- | :--- | :--- |
+| `Foundation.URL` metadata accessor | `0x1025b2098` | Runtime VWT size & destroy for Swift `URL` |
+| `URL._unconditionallyBridgeFromObjectiveC(_:)` | `0x1025b2020` | Bridges `NSURL` into Swift `URL` buffer (`x8`) |
+| `AlightMotion.SceneInfo` metadata accessor | `0x1003c5d54` | Runtime VWT size & destroy for `SceneInfo` (`0x1003c6b10` is `Optional<SceneInfo>`) |
+| `FileManagerExt.loadSceneInfo(url:isElement:)` | `0x100244ed8` | Parses `.xml` `URL` into `SceneInfo` (`x8`), throws in `x21` |
+| `openProject(sceneInfo:)` | `0x100507f78` | Resolves `MainNC` -> `MainVC` (`ProjectOpenDelegate`) and pushes `ProjectEditVC` |
+| `swift_errorRelease` | `0x1025bb56c` | Releases thrown Swift error in `x21` |
